@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gc
+import sys
 from collections import deque
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +28,19 @@ V1_COLLECTION = "v1_naive"
 V2_COLLECTION = "v2_table_aware"
 COLLECTION_VERSIONS = {V1_COLLECTION: "v1", V2_COLLECTION: "v2"}
 MAX_EMBED_BYTES = 8191
+
+
+def trim_heap() -> None:
+    """Collect garbage and ask glibc to release unused heap pages."""
+    gc.collect()
+    if sys.platform == "linux":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+
+_trim_heap = trim_heap
 
 
 def load_chunks(collection_name: str, parsed_dir: Path | None = None) -> list[Chunk]:
@@ -98,9 +114,10 @@ class VectorStore:
         self._owns_client = client is None
         self._lock = RLock()
         self._closed = False
-        self.qdrant = QdrantClient(
-            path=str(path or self.settings.qdrant_db_dir), force_disable_check_same_thread=True
-        )
+        qdrant_path = str(path or self.settings.qdrant_db_dir)
+        self.qdrant = QdrantClient(path=qdrant_path, force_disable_check_same_thread=True)
+        if qdrant_path != ":memory:":
+            _trim_heap()
 
     def __enter__(self) -> Self:
         return self

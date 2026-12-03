@@ -49,6 +49,7 @@ class CrossEncoderReranker:
         self.top_n = top_n
         self._scorer = scorer
         self._load_lock = Lock()
+        self._infer_lock = Lock()
 
     def _get_scorer(self) -> Scorer:
         with self._load_lock:
@@ -60,7 +61,7 @@ class CrossEncoderReranker:
                 name = resolve_reranker_model(get_settings().reranker_model, device)
                 # Request logits explicitly. Single-label CrossEncoders can default to sigmoid.
                 model = CrossEncoder(name, device=device, activation_fn=Identity())
-                self._scorer = partial(model.predict, show_progress_bar=False)
+                self._scorer = partial(model.predict, batch_size=4, show_progress_bar=False)
             return self._scorer
 
     def rerank(
@@ -73,7 +74,8 @@ class CrossEncoderReranker:
         if not pool or top_k <= 0:
             return []
         pairs = [(query, hit.chunk.text) for hit in pool]
-        logits = [float(value) for value in self._get_scorer()(pairs)]
+        with self._infer_lock:
+            logits = [float(value) for value in self._get_scorer()(pairs)]
         if not all(math.isfinite(value) for value in logits):
             raise ValueError("cross-encoder returned a non-finite logit")
         ordered = sorted(zip(logits, pool, strict=True), key=lambda item: -item[0])

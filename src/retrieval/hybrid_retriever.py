@@ -185,6 +185,7 @@ class HybridRetriever:
         self._patterns = _company_patterns(self.chunks)
         corpus = [financial_tokenize(chunk.text) for chunk in self.chunks]
         self._bm25 = BM25Okapi(corpus) if any(corpus) else None
+        del corpus
 
     def route_query(self, query: str) -> QueryMetadata:
         """Return the requested filter before candidate-count fallback."""

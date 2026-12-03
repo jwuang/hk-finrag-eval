@@ -72,6 +72,35 @@ def store(client: OpenAIClient, tmp_path: Path) -> Iterator[VectorStore]:
         yield db
 
 
+def test_trim_heap_handles_platform_and_libc(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        patch.object(vector_store.gc, "collect") as collect,
+        patch.object(vector_store.ctypes, "CDLL") as load_libc,
+    ):
+        monkeypatch.setattr(sys, "platform", "darwin")
+        vector_store._trim_heap()
+        load_libc.assert_not_called()
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        vector_store._trim_heap()
+        load_libc.assert_called_once_with("libc.so.6")
+        load_libc.return_value.malloc_trim.assert_called_once_with(0)
+
+        load_libc.return_value = object()  # libc without malloc_trim
+        vector_store._trim_heap()
+        load_libc.side_effect = OSError("libc.so.6 unavailable")
+        vector_store._trim_heap()
+        assert collect.call_count == 4
+
+
+def test_vector_store_trims_only_on_disk(tmp_path: Path, client: OpenAIClient) -> None:
+    with patch.object(vector_store, "_trim_heap") as trim:
+        with VectorStore(":memory:", client):
+            trim.assert_not_called()
+        with VectorStore(tmp_path, client):
+            trim.assert_called_once_with()
+
+
 def test_index_payload_uuid_filters_guard_and_reopen(
     client: OpenAIClient,
     api: OfflineAPI,

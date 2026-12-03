@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
-from threading import RLock
+from threading import Lock, RLock
 from time import perf_counter
 from types import TracebackType
 from typing import Any, Self, cast
@@ -29,7 +29,7 @@ from src.retrieval.reranker import (
     SearchQueries,
     expand_abbreviations,
 )
-from src.retrieval.vector_store import V1_COLLECTION, VectorStore, _embedding_input
+from src.retrieval.vector_store import V1_COLLECTION, VectorStore, _embedding_input, trim_heap
 from src.schemas import (
     Citation,
     PipelineVersion,
@@ -247,6 +247,8 @@ class FinRAGPipeline:
         self._cache = semantic_cache
         self._resources = ExitStack()
         self._lock = RLock()
+        self._cold_lock = Lock()
+        self._cache_revision = 0
         self._closed = False
 
     def __enter__(self) -> Self:
@@ -309,6 +311,7 @@ class FinRAGPipeline:
                 self._prepare(version)
         if requested & {PipelineVersion.V3, PipelineVersion.V4}:
             self._get_reranker()._get_scorer()
+        trim_heap()
 
     def _query_inputs(
         self, question: str, version: PipelineVersion, client: OpenAIClient
@@ -328,20 +331,13 @@ class FinRAGPipeline:
         routed, embedding = self._query_inputs(question, response.version, client)
         assert routed is not None
         key = (response.version.value, routed.company, routed.fiscal_years)
-        cache.store(question, embedding.embeddings[0], key, response)
+        with self._cold_lock:
+            cache.store(question, embedding.embeddings[0], key, response)
+            self._cache_revision += 1
 
-    def _reranked(
-        self,
-        question: str,
-        vector: Sequence[float],
-        routed: QueryMetadata,
-        client: OpenAIClient,
-        use_llm_expansion: bool | None,
-        top_k: int,
-    ) -> tuple[list[RetrievalResult], TokenUsage]:
-        hybrid = self._hybrid
-        assert hybrid is not None
-        reranker = self._get_reranker()
+    def _expand(
+        self, question: str, client: OpenAIClient, use_llm_expansion: bool | None
+    ) -> tuple[list[str], TokenUsage]:
         # The per-request copy preserves an injected expander's settings across concurrent calls.
         expander = (
             copy(self._expander)
@@ -352,10 +348,23 @@ class FinRAGPipeline:
         expander.client = cast(OpenAIClient, meter)
         if use_llm_expansion is not None:
             expander.use_llm_expansion = use_llm_expansion
+        searches = expander.expand(question)
+        return searches, meter.usage
 
+    def _reranked(
+        self,
+        question: str,
+        vector: Sequence[float],
+        routed: QueryMetadata,
+        searches: Sequence[str],
+        top_k: int,
+    ) -> list[RetrievalResult]:
+        hybrid = self._hybrid
+        assert hybrid is not None
+        reranker = self._get_reranker()
         primary = expand_abbreviations(question)
         rankings = []
-        for search in expander.expand(question):
+        for search in searches:
             metadata = routed
             if search not in (question, primary):
                 sub = hybrid.route_query(search)
@@ -372,7 +381,7 @@ class FinRAGPipeline:
             if len(rankings) == 1
             else reciprocal_rank_fusion(rankings, top_k=reranker.top_n)
         )
-        return reranker.rerank(question, pool, top_k=top_k), meter.usage
+        return reranker.rerank(question, pool, top_k=top_k)
 
     def query(
         self,
@@ -404,6 +413,8 @@ class FinRAGPipeline:
         vector = embedding.embeddings[0]
         usage = TokenUsage(estimated_cost_usd=0.0) + embedding
         cache_key: MetadataKey | None = None
+        cache_revision = self._cache_revision
+        cold_in_progress = False
         if version == PipelineVersion.V4 and use_cache:
             assert routed is not None
             cache_key = (version.value, routed.company, routed.fiscal_years)
@@ -412,92 +423,114 @@ class FinRAGPipeline:
             cached = semantic_cache.lookup(question, vector, cache_key)
             if cached is not None:
                 return PipelineTrace(cached, [], routed, None)
+            cold_in_progress = self._cold_lock.locked()
 
-        top_score = None
-        retrieval_k = max(5, retrieval_k)
-        if version == PipelineVersion.V1:
-            assert self._store is not None
-            ranked = self._store.search(V1_COLLECTION, query_vector=vector, top_k=retrieval_k)
-        elif version == PipelineVersion.V2:
-            assert hybrid is not None
-            ranked, _ = hybrid.retrieve_with_meta(
-                question, query_vector=vector, metadata=routed, top_k=retrieval_k
-            )
-        else:
-            assert routed is not None
-            ranked, expansion_usage = self._reranked(
-                question, vector, routed, client, use_llm_expansion, retrieval_k
-            )
-            usage += expansion_usage
-            top_score = ranked[0].score if ranked else None
-
-        hits = ranked[:5]
-        traces: list[ToolCallTrace] = []
-        citations: list[Citation] = []
-        abstained = False
-        if version == PipelineVersion.V4:
-            if top_score is None or top_score < self.abstention_threshold:
-                final = _Answer.refusal(_REFUSAL)
-            else:
-                final, traces, generation_usage = _generate_quant(
-                    client, _messages(question, hits, version)
-                )
-                usage += generation_usage
-            if not final.abstained:
-                citations = _supported_citations(hits, final.answer, final.citations)
-                if not citations:
-                    final = _Answer.refusal(
-                        "I could not verify a supporting filing excerpt for this answer."
-                    )
-            abstained = final.abstained
-            if abstained:
-                answer = _PAGE.sub("", final.answer).strip()
-                if not answer or not is_clean_refusal(True, answer):
-                    answer = _REFUSAL
-                numeric, unit = None, None
-            else:
-                answer = _render_pages(final.answer, citations)
-                numeric, unit = final.numeric_value, final.unit
-        else:
-            reply = client.chat_completion(
-                _messages(question, hits, version),
-                model=client.settings.openai_gen_model,
-                temperature=0.0,
-            )
-            usage += reply
-            if reply.content is None:
-                raise ValueError("Missing financial answer")
-            answer = reply.content
-            numeric, unit = parse_numeric_and_unit(_PAGE.sub("", answer))
-            if version == PipelineVersion.V1:
-                citations = [
-                    Citation(
-                        doc_name=h.chunk.doc_name,
-                        page_num=h.chunk.page_num,
-                        chunk_id=h.chunk.chunk_id,
-                    )
-                    for h in hits
-                ]
-            else:
-                citations = _supported_citations(hits, answer)
-                answer = _render_pages(answer, citations)
-
-        response = QueryResponse(
-            version=version,
-            answer=answer,
-            numeric_value=numeric,
-            unit=unit,
-            citations=citations,
-            tool_calls=traces,
-            abstained=abstained,
-            latency_ms=(perf_counter() - start) * 1000,
-            token_usage=usage,
+        # v3 rewrites only query text and can overlap before local retrieval starts.
+        expansion = (
+            self._expand(question, client, use_llm_expansion)
+            if version == PipelineVersion.V3 else None
         )
-        if cache_key is not None:
-            assert semantic_cache is not None
-            semantic_cache.store(question, vector, cache_key, response)
-        response.latency_ms = (perf_counter() - start) * 1000
-        return PipelineTrace(response, ranked, routed, top_score)
+        with self._cold_lock:
+            # Recheck after contention or a store between the optimistic lookup and lock acquisition.
+            # An uncontended miss has already been counted by the backend.
+            if cache_key is not None and (cold_in_progress or cache_revision != self._cache_revision):
+                assert semantic_cache is not None
+                cached = semantic_cache.lookup(question, vector, cache_key)
+                if cached is not None:
+                    cached.latency_ms = (perf_counter() - start) * 1000
+                    return PipelineTrace(cached, [], routed, None)
+
+            top_score = None
+            retrieval_k = max(5, retrieval_k)
+            if version == PipelineVersion.V1:
+                assert self._store is not None
+                ranked = self._store.search(V1_COLLECTION, query_vector=vector, top_k=retrieval_k)
+            elif version == PipelineVersion.V2:
+                assert hybrid is not None
+                ranked, _ = hybrid.retrieve_with_meta(
+                    question, query_vector=vector, metadata=routed, top_k=retrieval_k
+                )
+            else:
+                assert routed is not None
+                searches, expansion_usage = expansion or self._expand(
+                    question, client, use_llm_expansion
+                )
+                try:
+                    ranked = self._reranked(question, vector, routed, searches, retrieval_k)
+                finally:
+                    # Return unused CrossEncoder heap pages before the next cold request.
+                    trim_heap()
+                usage += expansion_usage
+                top_score = ranked[0].score if ranked else None
+
+            hits = ranked[:5]
+            traces: list[ToolCallTrace] = []
+            citations: list[Citation] = []
+            abstained = False
+            if version == PipelineVersion.V4:
+                if top_score is None or top_score < self.abstention_threshold:
+                    final = _Answer.refusal(_REFUSAL)
+                else:
+                    final, traces, generation_usage = _generate_quant(
+                        client, _messages(question, hits, version)
+                    )
+                    usage += generation_usage
+                if not final.abstained:
+                    citations = _supported_citations(hits, final.answer, final.citations)
+                    if not citations:
+                        final = _Answer.refusal(
+                            "I could not verify a supporting filing excerpt for this answer."
+                        )
+                abstained = final.abstained
+                if abstained:
+                    answer = _PAGE.sub("", final.answer).strip()
+                    if not answer or not is_clean_refusal(True, answer):
+                        answer = _REFUSAL
+                    numeric, unit = None, None
+                else:
+                    answer = _render_pages(final.answer, citations)
+                    numeric, unit = final.numeric_value, final.unit
+            else:
+                reply = client.chat_completion(
+                    _messages(question, hits, version),
+                    model=client.settings.openai_gen_model,
+                    temperature=0.0,
+                )
+                usage += reply
+                if reply.content is None:
+                    raise ValueError("Missing financial answer")
+                answer = reply.content
+                numeric, unit = parse_numeric_and_unit(_PAGE.sub("", answer))
+                if version == PipelineVersion.V1:
+                    citations = [
+                        Citation(
+                            doc_name=h.chunk.doc_name,
+                            page_num=h.chunk.page_num,
+                            chunk_id=h.chunk.chunk_id,
+                        )
+                        for h in hits
+                    ]
+                else:
+                    citations = _supported_citations(hits, answer)
+                    answer = _render_pages(answer, citations)
+
+            response = QueryResponse(
+                version=version,
+                answer=answer,
+                numeric_value=numeric,
+                unit=unit,
+                citations=citations,
+                tool_calls=traces,
+                abstained=abstained,
+                latency_ms=(perf_counter() - start) * 1000,
+                token_usage=usage,
+            )
+            if cache_key is not None:
+                assert semantic_cache is not None
+                semantic_cache.store(question, vector, cache_key, response)
+                self._cache_revision += 1
+            response.latency_ms = (perf_counter() - start) * 1000
+            return PipelineTrace(response, ranked, routed, top_score)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
