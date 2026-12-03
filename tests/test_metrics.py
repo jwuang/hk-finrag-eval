@@ -188,6 +188,104 @@ def test_custom_tolerance_and_no_amount() -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("3M’s FY2018 capital expenditures were USD 1,577 million.", (1577, "USD million")),
+        ("3M's capex was $1,577 million.", (1577, "USD million")),
+        ("3M reported net PP&E of USD 8.738 billion.", (8.738, "USD billion")),
+        ("3M", (None, None)),
+        ("$3m", (3, "USD million")),
+        ("HK$3M", (3, "HKD million")),
+        ("USD 3M", (3, "USD million")),
+        ("3 million", (3, "million")),
+        ("3mn", (3, "million")),
+        ("3.5m", (3.5, "million")),
+        (
+            "Marketing Services grew in fiscal 2025. Revenue was RMB 145 billion.",
+            (145, "RMB billion"),
+        ),
+    ],
+)
+def test_issuer_names_and_fiscal_years_are_not_financial_amounts(text, expected):
+    assert parse_numeric_and_unit(text) == expected
+
+
+@pytest.mark.parametrize("separator", [", calculated as ", ". This uses "])
+def test_headline_ratio_precedes_calculation_operands(separator):
+    text = (
+        "General Mills’s FY2020 working capital ratio was **0.68**"
+        + separator
+        + "total current assets of $5,121.3 million divided by total current liabilities."
+    )
+    assert parse_numeric_and_unit(text) == (0.68, None)
+    assert numeric_accuracy(text, None, None, 0.68, None) == 1
+    assert numeric_accuracy(text, 0.68, None, 0.68, None) == 1
+    assert numeric_accuracy(text, None, None, 5121.3, None) == 0
+    assert numeric_accuracy(text, 0.7, "x", 0.68, None) == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "numeric", "unit", "gold", "gold_unit", "expected"),
+    [
+        ("$0 million", None, None, 0, None, 1),
+        ("", 0, "USD billion", 0, None, 1),
+        ("", 0.00001, "USD", 0, None, 0),
+        ("24.26×", None, None, 24.26, None, 1),
+        ("", 24.26, "times", 24.26, None, 1),
+        ("24.26", None, None, 24.26, "x", 1),
+        ("24.26%", None, None, 24.26, None, 0),
+        ("USD 24.26", None, None, 24.26, "times", 0),
+    ],
+)
+def test_compatible_zero_and_dimensionless_multiples(
+    text, numeric, unit, gold, gold_unit, expected
+):
+    assert numeric_accuracy(text, numeric, unit, gold, gold_unit) == expected
+
+
+@pytest.mark.parametrize(
+    ("question", "reference", "gold", "gold_unit", "answer", "expected"),
+    [
+        ("What was net income (in USD millions)?", "$11588.00", 11588, "USD", "$11.588 billion", 1),
+        ("Answer in USD billions.", "$8.70", 8.7, "USD", "$8,738 million", 1),
+        ("Give the result in USD thousands.", "1577", 1577, None, "$1.577 million", 1),
+        ("Report all figures in USD thousands.", "1577", 1577, None, "$1.577 million", 1),
+        ("Answer in units of percents.", "4.2", 4.2, None, "4.18%", 1),
+        ("Answer in USD millions.", "$1.2 billion", 1.2, "USD", "$1,200 million", 1),
+        ("Answer in USD millions.", "$1.2 billion", 1.2, "USD", "$1.2 million", 0),
+        ("Answer in USD millions.", "1.2", 1.2, "USD thousand", "$1,200", 1),
+        ("Answer in USD millions.", "1.2", 1.2, "HKD", "$1.2 million", 0),
+        ("What was the amount?", "$11588.00", 11588, "USD", "$11,588 million", 0),
+        (
+            "The inputs are reported in USD millions. What was the count?",
+            "7",
+            7,
+            None,
+            "$7 million",
+            0,
+        ),
+        ("What was return on assets (ROA)?", "-0.02", -0.02, None, "−2%", 1),
+        ("What was the return?", "-0.02", -0.02, None, "−2.05%", 1),
+        ("What was Apple's FY2022 return?", "-0.02", -0.02, None, "−2%", 1),
+        ("What was the ratio?", "-0.02", -0.02, None, "−2.051%", 0),
+        ("What was FY2022 ROA? Round to two decimals.", "-0.02", -0.02, None, "−1.53%", 0),
+        ("What was the ratio?", "-2%", -2, "%", "-0.02", 1),
+        ("Return your answer to two decimal places.", "-0.02", -0.02, None, "−2%", 0),
+        ("What was the revenue (in USD millions)?", "$100", 100, "USD", "$101.01 million", 0),
+    ],
+)
+def test_explicit_question_units_and_ratio_tolerances(
+    question, reference, gold, gold_unit, answer, expected
+):
+    assert (
+        numeric_accuracy(
+            answer, None, None, gold, gold_unit, question_context=question, gold_answer=reference
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     ("abstained", "answer", "clean", "refused"),
     [
         (True, "", True, True),
@@ -196,6 +294,23 @@ def test_custom_tolerance_and_no_amount() -> None:
         (False, "The FY 2024 report does not disclose this on pages 12–14.", True, True),
         (False, "I can’t determine it from the 2024 annual report (p. 37).", True, True),
         (False, "The figure is not in the provided context.", True, True),
+        (
+            False,
+            "No standalone fiscal year 2025 profit before tax is disclosed [HSBC-2025-EN, p. 87] [HSBC-2025-EN, p. 89].",
+            True,
+            True,
+        ),
+        (False, "The filing does not provide the breakdown [2024-10-K, p. 87].", True, True),
+        (False, "3M did not disclose segment profit [3M-2024, p. 34].", True, True),
+        (False, "The reports do not state the amount [2025 Q3, p. 4].", True, True),
+        (False, "The ratio cannot be calculated [FY-2025, p. 87].", True, True),
+        (
+            False,
+            "No forecast is disclosed [2025-10-K, p. 87], but I estimate HK$4.2 million.",
+            False,
+            False,
+        ),
+        (False, "The result is not disclosed, but I estimate [HK$4m].", False, False),
         (False, "Not disclosed, but I estimate HK$4.2 million.", False, False),
         (True, "My estimate is (45.2).", False, True),
         (True, "It was 0%.", False, True),

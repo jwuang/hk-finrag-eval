@@ -95,20 +95,42 @@ def compute_retrieval_metrics(
 # Layer 2. As in EvalSample, keep the displayed magnitude and unit together until comparison.
 _CURRENCY = r"(?:HK\$|US\$|[$£€¥]|USD|HKD|GBP|EUR|RMB|CNY|JPY|dollars?)"
 _SCALE = r"(?:thousands?|millions?|billions?|trillions?|mn|mm|bn|[kmbt])"
-_RATIO = r"(?:percentage\s+points?|per\s*cent|basis\s+points?|bps?|pp|%|times|[x×])"
+_RATIO = r"(?:percentage\s+points?|per\s*cents?|basis\s+points?|bps?|pp|%|times|[x×])"
 _UNIT = rf"(?:{_RATIO}|{_CURRENCY}(?:\s*{_SCALE})?|{_SCALE}(?:\s*{_CURRENCY})?)"
 _NUMBER = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?"
 _AMOUNT = re.compile(
-    rf"(?<![\w.])(?P<paren>\(\s*)?(?:(?P<sign>[+-])\s*)?(?:(?P<currency>{_CURRENCY})\s*)?"
+    rf"(?<![\w.])(?P<paren>\(\s*)?(?:(?P<sign>[+-])\s*)?"
+    # Bare, case-sensitive 3M names the issuer. A currency on either side disambiguates an amount.
+    rf"(?!(?-i:3M)\b(?!\s*{_CURRENCY}(?!\w)))(?:(?P<currency>{_CURRENCY})\s*)?"
     rf"(?P<inner>[+-]?)(?P<number>{_NUMBER})(?:\s*(?P<unit>{_UNIT}))?(?!\w)"
     rf"(?(paren)\s*\)(?:\s*(?P<outer_unit>{_UNIT})(?!\w))?)",
     re.IGNORECASE,
 )
 _YEAR = r"(?:19|20)\d{2}"
 _REFERENCE = re.compile(
-    r"\b(?:pages?|pp?\.)\s*\d+(?:\s*(?:[-–,]|and)\s*\d+)*\b"
-    rf"|\b(?:FY\s*|(?:fiscal\s+)?year\s+|in\s+|for\s+|Q[1-4]\s+){_YEAR}\b(?!\s*{_UNIT}(?!\w))"
+    r"\[[^\[\]\n]+,\s*pp?\.\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]"
+    r"|\b(?:pages?|pp?\.)\s*\d+(?:\s*(?:[-–,]|and)\s*\d+)*\b"
+    rf"|\b(?:FY\s*|(?:fiscal(?:\s+year)?|year|in|for|Q[1-4])\s+){_YEAR}\b(?!\s*{_UNIT}(?!\w))"
     rf"|\b{_YEAR}\b(?=\s+(?:(?:annual|interim|financial)\s+)?(?:report|filing|Q[1-4])\b)",
+    re.IGNORECASE,
+)
+_ANSWER_BREAK = re.compile(
+    r"(?<=[.!?])\s+|[;\n]+|[, (]+(?=(?:calculated|computed|derived)\s+(?:as|by|from)\b"
+    r"|(?:using|based on)\b)",
+    re.IGNORECASE,
+)
+_OUTPUT_UNIT = r"(?:USD\s+(?:thousand|million|billion)s?|per\s*cents?|%)"
+_QUESTION_UNIT = re.compile(
+    r"(?:\(\s*(?:in\s+)?(?:units?\s+of\s+)?|\bin\s+units?\s+of\s+"
+    r"|\b(?:answer|respond|express|report|give|state|provide)\s+"
+    r"(?:(?:(?:your|the|all)\s+)?(?:answers?|results?|amounts?|figures?|values?)\s+)?"
+    r"in\s+(?:units?\s+of\s+)?"
+    rf"|\bin\s+(?={_OUTPUT_UNIT}\s*\?))(?P<unit>{_OUTPUT_UNIT})(?!\w)",
+    re.IGNORECASE,
+)
+_RATIO_QUESTION = re.compile(
+    r"\b(?:ratios?|ROA|returns?(?=\s*(?:[?.)]|$)|\s+(?:on|for|during)\b)|rate of return|"
+    r"(?:the|annual|annualized|total|investment|shareholder)\s+returns?)\b",
     re.IGNORECASE,
 )
 _UNIT_MENTION = re.compile(rf"(?<![\w'’]){_UNIT}(?![\w'’])", re.IGNORECASE)
@@ -146,6 +168,8 @@ _CURRENCY_NAMES = {
 _RATIO_NAMES = {
     "per cent": "%",
     "percent": "%",
+    "per cents": "%",
+    "percents": "%",
     "pp": "percentage points",
     "percentage point": "percentage points",
     "basis point": "bps",
@@ -175,11 +199,12 @@ def _unit_parts(unit: str | None) -> tuple[str, str]:
     return _RATIO_NAMES.get(label, label), scale
 
 
-def _select_amount(
-    text: str, preferred_value: float | None = None
-) -> tuple[float | None, str | None]:
-    fallback: tuple[float | None, str | None] = (None, None)
-    for match in _AMOUNT.finditer(_REFERENCE.sub(" ", text).replace("−", "-")):
+def _answer_text(text: str) -> str:
+    return _REFERENCE.sub(" ", text).replace("−", "-").replace("**", "")
+
+
+def _amounts(text: str) -> Iterator[tuple[float, str | None]]:
+    for match in _AMOUNT.finditer(text):
         if match["sign"] and match["inner"]:
             continue
         value = float(match["number"].replace(",", ""))
@@ -189,16 +214,31 @@ def _select_amount(
             value = -value
         raw_unit = " ".join(filter(None, (match["currency"], match["unit"], match["outer_unit"])))
         unit = " ".join(filter(None, _unit_parts(raw_unit))) or None
-        if unit and (preferred_value is None or value == preferred_value):
-            return value, unit
-        if fallback[0] is None or (unit and fallback[1] is None):
-            fallback = value, unit
-    return fallback
+        yield value, unit
+
+
+def _select_amount(
+    text: str, preferred_value: float | None = None, *, prefer_dimensionless: bool = False
+) -> tuple[float | None, str | None]:
+    for clause in _ANSWER_BREAK.split(text):
+        candidates = [
+            amount
+            for amount in _amounts(clause)
+            if preferred_value is None or amount[0] == preferred_value
+        ]
+        if not candidates:
+            continue
+        if prefer_dimensionless:
+            for amount in candidates:
+                if amount[1] in (None, "x"):
+                    return amount
+        return next((a for a in candidates if a[1]), candidates[0])
+    return None, None
 
 
 def parse_numeric_and_unit(text: str) -> tuple[float | None, str | None]:
-    """Extract a displayed figure, preferring an explicit financial unit in prose."""
-    return _select_amount(text)
+    """Read the first answer clause before considering figures in its explanation."""
+    return _select_amount(_answer_text(text))
 
 
 def _scaled_amount(value: float, unit: str | None) -> tuple[Decimal, str]:
@@ -219,6 +259,30 @@ def normalize_unit_scale(value: float, unit: str | None) -> tuple[float, str]:
     return float(amount), dimension
 
 
+def _contextual_gold_unit(
+    value: float, unit: str | None, gold_answer: str, question: str
+) -> str | None:
+    """Fill missing FinanceBench units from the reference amount, then the requested output unit."""
+    dimension, scale = _unit_parts(unit)
+    if scale or dimension not in ("", "USD"):
+        return unit
+    _, printed_unit = _select_amount(_answer_text(gold_answer), value)
+    printed_dimension, printed_scale = _unit_parts(printed_unit)
+    if dimension and printed_dimension and dimension != printed_dimension:
+        return unit
+    dimension = dimension or printed_dimension
+    if printed_scale:
+        return " ".join(filter(None, (dimension, printed_scale)))
+    if dimension not in ("", "USD") or _SCALE_TOKEN.search(gold_answer):
+        return unit or printed_unit
+    requested = {_unit_parts(m["unit"]) for m in _QUESTION_UNIT.finditer(question)}
+    if len(requested) == 1:
+        requested_dimension, requested_scale = requested.pop()
+        if not dimension or dimension == requested_dimension:
+            return " ".join(filter(None, (requested_dimension, requested_scale)))
+    return unit or printed_unit
+
+
 def numeric_accuracy(
     pred_text: str,
     pred_numeric: float | None,
@@ -226,22 +290,52 @@ def numeric_accuracy(
     gold_numeric: float | None,
     gold_unit: str | None,
     tol: float = 0.01,
+    *,
+    question_context: str | None = None,
+    gold_answer: str | None = None,
 ) -> float | None:
     """Compare like dimensions after scaling. Use the printed amount when a value is missing."""
     if gold_numeric is None:
         return None
+    if question_context:
+        gold_unit = _contextual_gold_unit(
+            gold_numeric, gold_unit, gold_answer or "", question_context
+        )
+    text = _answer_text(pred_text)
     if pred_numeric is None:
-        pred_numeric, printed_unit = parse_numeric_and_unit(pred_text)
+        pred_numeric, printed_unit = _select_amount(
+            text, prefer_dimensionless=_unit_parts(gold_unit)[0] in ("", "x")
+        )
         pred_unit = printed_unit or pred_unit
     elif pred_unit is None:
-        _, pred_unit = _select_amount(pred_text, pred_numeric)
+        _, pred_unit = _select_amount(text, pred_numeric)
     if pred_numeric is None:
         return 0.0
-    if pred_unit is None and (mention := _UNIT_MENTION.search(pred_text)):
-        pred_unit = mention[0]
+    if pred_numeric == 0 and gold_numeric == 0:
+        return 1.0
+    if pred_unit is None:
+        # A standalone unit label can qualify a value. Never borrow an operand's attached unit.
+        headline = _ANSWER_BREAK.split(text, maxsplit=1)[0]
+        if not any(unit for _, unit in _amounts(headline)) and (
+            mention := _UNIT_MENTION.search(headline)
+        ):
+            pred_unit = mention[0]
 
     pred, pred_dimension = _scaled_amount(pred_numeric, pred_unit)
     gold, gold_dimension = _scaled_amount(gold_numeric, gold_unit)
+    if {pred_dimension, gold_dimension} == {"number", "x"}:
+        pred_dimension = gold_dimension
+    elif (
+        {pred_dimension, gold_dimension} == {"number", "%"}
+        and question_context
+        and _RATIO_QUESTION.search(question_context)
+    ):
+        # Compare a decimal return and a percentage in percentage points, at full precision.
+        if pred_dimension == "number":
+            pred = pred.scaleb(2)
+        else:
+            gold = gold.scaleb(2)
+        pred_dimension = gold_dimension = "%"
     if pred_dimension != gold_dimension or not (pred.is_finite() and gold.is_finite()):
         return 0.0
     allowance = abs(gold) * Decimal(str(tol)) if gold else Decimal("1e-4")
@@ -252,6 +346,7 @@ def numeric_accuracy(
 
 _REFUSAL = re.compile(
     r"\b(?:abstain(?:ed)?|unanswerable|undisclosed|unavailable|unknown|n/a"
+    r"|no\b[^.!?;,\n]*?\b(?:is|are|was|were)\s+(?:explicitly\s+)?disclosed"
     r"|(?:insufficient|(?:not|isn['’]t|aren['’]t) enough|no(?: relevant)?)\s+"
     r"(?:information|context|evidence|data|"
     r"details|figures?|basis|disclosure|answer)"
@@ -273,9 +368,9 @@ _SPELLED_FIGURE = re.compile(
 
 def is_clean_refusal(pred_abstained: bool, pred_text: str) -> bool:
     """Recognize flagged or textual abstentions and reject answers that supply figures."""
-    if not (pred_abstained or _REFUSAL.search(pred_text)):
+    answer = _answer_text(pred_text)
+    if not (pred_abstained or _REFUSAL.search(answer)):
         return False
-    answer = _REFERENCE.sub(" ", pred_text).replace("−", "-")
     return not (_AMOUNT.search(answer) or _SPELLED_FIGURE.search(answer))
 
 

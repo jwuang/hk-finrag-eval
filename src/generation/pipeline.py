@@ -38,7 +38,7 @@ from src.schemas import (
     TokenUsage,
     ToolCallTrace,
 )
-from src.utils.openai_client import OpenAIClient, StructuredResult
+from src.utils.openai_client import EmbeddingResult, OpenAIClient, StructuredResult
 
 
 @dataclass
@@ -103,19 +103,24 @@ _PAGE = re.compile(r"\[([^\[\]\n]+),\s*p\.\s*(\d+)\]")
 _MAX_TOOL_ROUNDS = 4
 
 
+def format_excerpts(hits: Sequence[RetrievalResult], version: PipelineVersion) -> list[str]:
+    """Render each excerpt identically for generation and its faithfulness judge."""
+    if version == PipelineVersion.V1:
+        return [hit.chunk.text for hit in hits]
+    return [
+        f"[{c.doc_name}, p. {c.page_num}] chunk_id={c.chunk_id} | {c.company} | "
+        f"filing year {c.fiscal_year}\n{c.text}"
+        for c in (hit.chunk for hit in hits)
+    ]
+
+
 def _messages(
     question: str, hits: Sequence[RetrievalResult], version: PipelineVersion
 ) -> list[ChatCompletionMessageParam]:
+    system = _QUANT if version == PipelineVersion.V4 else _FINANCIAL
     if version == PipelineVersion.V1:
         system = "Answer the question using the following excerpts."
-        excerpts = "\n\n".join(hit.chunk.text for hit in hits)
-    else:
-        system = _QUANT if version == PipelineVersion.V4 else _FINANCIAL
-        excerpts = "\n\n".join(
-            f"[{c.doc_name}, p. {c.page_num}] chunk_id={c.chunk_id} | {c.company} | "
-            f"filing year {c.fiscal_year}\n{c.text}"
-            for c in (hit.chunk for hit in hits)
-        )
+    excerpts = "\n\n".join(format_excerpts(hits, version))
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": f"Question: {question}\n\nExcerpts:\n{excerpts}"},
@@ -290,6 +295,41 @@ class FinRAGPipeline:
                 self._hybrid = HybridRetriever(self._store)
             return self._client
 
+    def _get_reranker(self) -> CrossEncoderReranker:
+        with self._lock:
+            if self._reranker is None:
+                self._reranker = CrossEncoderReranker(top_n=20)
+            return self._reranker
+
+    def warmup(self, versions: Sequence[PipelineVersion | str] = (PipelineVersion.V4,)) -> None:
+        """Open the shared indexes and load the requested scorer before timing queries."""
+        requested = {PipelineVersion(v) for v in versions}
+        for version in PipelineVersion:
+            if version in requested:
+                self._prepare(version)
+        if requested & {PipelineVersion.V3, PipelineVersion.V4}:
+            self._get_reranker()._get_scorer()
+
+    def _query_inputs(
+        self, question: str, version: PipelineVersion, client: OpenAIClient
+    ) -> tuple[QueryMetadata | None, EmbeddingResult]:
+        routed = (
+            self._hybrid.route_query(question)
+            if version != PipelineVersion.V1 and self._hybrid is not None
+            else None
+        )
+        return routed, client.embed_texts([_embedding_input(question)])
+
+    def seed_cache(self, question: str, response: QueryResponse, cache: SemanticCache) -> None:
+        """Seed a replay using the same route and SQLite-cached embedding as the cold query."""
+        if response.version != PipelineVersion.V4:
+            raise ValueError("Semantic replay requires a v4 response")
+        client = self._prepare(response.version)
+        routed, embedding = self._query_inputs(question, response.version, client)
+        assert routed is not None
+        key = (response.version.value, routed.company, routed.fiscal_years)
+        cache.store(question, embedding.embeddings[0], key, response)
+
     def _reranked(
         self,
         question: str,
@@ -297,13 +337,11 @@ class FinRAGPipeline:
         routed: QueryMetadata,
         client: OpenAIClient,
         use_llm_expansion: bool | None,
+        top_k: int,
     ) -> tuple[list[RetrievalResult], TokenUsage]:
         hybrid = self._hybrid
         assert hybrid is not None
-        with self._lock:
-            if self._reranker is None:
-                self._reranker = CrossEncoderReranker(top_n=20)
-            reranker = self._reranker
+        reranker = self._get_reranker()
         # The per-request copy preserves an injected expander's settings across concurrent calls.
         expander = (
             copy(self._expander)
@@ -334,7 +372,7 @@ class FinRAGPipeline:
             if len(rankings) == 1
             else reciprocal_rank_fusion(rankings, top_k=reranker.top_n)
         )
-        return reranker.rerank(question, pool, top_k=5), meter.usage
+        return reranker.rerank(question, pool, top_k=top_k), meter.usage
 
     def query(
         self,
@@ -352,46 +390,48 @@ class FinRAGPipeline:
         version: PipelineVersion | str = PipelineVersion.V4,
         use_cache: bool = True,
         use_llm_expansion: bool | None = None,
+        retrieval_k: int = 5,
+        semantic_cache: SemanticCache | None = None,
     ) -> PipelineTrace:
+        """Retain up to retrieval_k ranked hits for evaluation. Generation uses the first five."""
         start = perf_counter()
         version = PipelineVersion(version)
         if not question.strip():
             raise ValueError("question must contain text")
         client = self._prepare(version)
         hybrid = self._hybrid
-        routed = (
-            hybrid.route_query(question)
-            if version != PipelineVersion.V1 and hybrid is not None
-            else None
-        )
-        embedding = client.embed_texts([_embedding_input(question)])
+        routed, embedding = self._query_inputs(question, version, client)
         vector = embedding.embeddings[0]
         usage = TokenUsage(estimated_cost_usd=0.0) + embedding
         cache_key: MetadataKey | None = None
         if version == PipelineVersion.V4 and use_cache:
             assert routed is not None
             cache_key = (version.value, routed.company, routed.fiscal_years)
-            cached = self.semantic_cache.lookup(question, vector, cache_key)
+            if semantic_cache is None:
+                semantic_cache = self.semantic_cache
+            cached = semantic_cache.lookup(question, vector, cache_key)
             if cached is not None:
                 return PipelineTrace(cached, [], routed, None)
 
         top_score = None
+        retrieval_k = max(5, retrieval_k)
         if version == PipelineVersion.V1:
             assert self._store is not None
-            hits = self._store.search(V1_COLLECTION, query_vector=vector, top_k=5)
+            ranked = self._store.search(V1_COLLECTION, query_vector=vector, top_k=retrieval_k)
         elif version == PipelineVersion.V2:
             assert hybrid is not None
-            hits, _ = hybrid.retrieve_with_meta(
-                question, query_vector=vector, metadata=routed, top_k=5
+            ranked, _ = hybrid.retrieve_with_meta(
+                question, query_vector=vector, metadata=routed, top_k=retrieval_k
             )
         else:
             assert routed is not None
-            hits, expansion_usage = self._reranked(
-                question, vector, routed, client, use_llm_expansion
+            ranked, expansion_usage = self._reranked(
+                question, vector, routed, client, use_llm_expansion, retrieval_k
             )
             usage += expansion_usage
-            top_score = hits[0].score if hits else None
+            top_score = ranked[0].score if ranked else None
 
+        hits = ranked[:5]
         traces: list[ToolCallTrace] = []
         citations: list[Citation] = []
         abstained = False
@@ -454,9 +494,10 @@ class FinRAGPipeline:
             token_usage=usage,
         )
         if cache_key is not None:
-            self.semantic_cache.store(question, vector, cache_key, response)
+            assert semantic_cache is not None
+            semantic_cache.store(question, vector, cache_key, response)
         response.latency_ms = (perf_counter() - start) * 1000
-        return PipelineTrace(response, hits, routed, top_score)
+        return PipelineTrace(response, ranked, routed, top_score)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
