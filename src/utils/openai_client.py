@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Condition, RLock
 from time import perf_counter
 from types import TracebackType
-from typing import ClassVar, Generic, Self, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Self, TypeVar, cast
 
 from openai import (
     APIConnectionError,
@@ -46,6 +46,11 @@ from tenacity import (
 
 from src.config import Settings, get_settings
 from src.schemas import TokenUsage
+
+if TYPE_CHECKING:
+    from openai.types.responses import Response
+    from openai.types.responses.response_create_params import ResponseCreateParamsNonStreaming
+    from openai.types.shared import ReasoningEffort
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -114,10 +119,33 @@ def _request(call: Callable[[], T]) -> T:
     return call()
 
 
-def _rejected_option(error: APIStatusError, params: Mapping[str, object]) -> str | None:
+def _rejected_option(
+    error: APIStatusError, params: Mapping[str, object], *, tool_context: bool = False
+) -> str | None:
     if error.status_code not in {400, 422}:
         return None
-    message = error.message.casefold()
+    message = error.message.casefold().replace("'", "").replace('"', "")
+    if tool_context and ("reasoning_effort" in message or error.param == "reasoning_effort"):
+        if params.get("reasoning_effort") == "none":
+            if (
+                error.param in (None, "reasoning_effort")
+                and "none" in message
+                and any(
+                    phrase in message
+                    for phrase in (
+                        "unsupported value",
+                        "invalid value",
+                        "does not support none",
+                        "none is not supported",
+                        "none is unsupported",
+                        "cannot be none",
+                        "none is not allowed",
+                    )
+                )
+            ):
+                return "reasoning_effort"
+        elif "none" in message or "function tools" in message:
+            return "reasoning_effort"
     unsupported = (
         error.code in ("unsupported_parameter", "unsupported_value")
         or any(
@@ -153,6 +181,155 @@ def _chat_params(
     if max_tokens is not None:
         params["max_tokens"] = max_tokens
     return params
+
+
+def _responses_content(
+    content: str | Iterable[Mapping[str, Any]],
+) -> str | list[dict[str, object]]:
+    if isinstance(content, str):
+        return content
+    parts = []
+    for part in content:
+        kind = part["type"]
+        if kind in ("text", "refusal"):
+            parts.append({"type": "input_text", "text": part[kind]})
+        elif kind == "image_url":
+            image = part["image_url"]
+            parts.append(
+                {
+                    "type": "input_image",
+                    "image_url": image["url"],
+                    "detail": image.get("detail", "auto"),
+                }
+            )
+        elif kind == "file":
+            parts.append({"type": "input_file", **part["file"]})
+        else:
+            raise ValueError(f"Unsupported Responses input content: {kind!r}")
+    return parts
+
+
+def _responses_params(
+    params: CompletionCreateParamsNonStreaming,
+) -> "ResponseCreateParamsNonStreaming":
+    instructions = []
+    items: list[dict[str, object]] = []
+    for message in params["messages"]:
+        role = message["role"]
+        if role == "system":
+            content = message["content"]
+            instructions.append(
+                content if isinstance(content, str) else "".join(p["text"] for p in content)
+            )
+        elif role in ("user", "developer"):
+            items.append({"role": role, "content": _responses_content(message["content"])})
+        elif role == "assistant":
+            if content := message.get("content") or message.get("refusal"):
+                items.append({"role": role, "content": _responses_content(content)})
+            for call in message.get("tool_calls") or ():
+                if call["type"] != "function":
+                    raise ValueError("Responses fallback requires function tool calls")
+                items.append({"type": "function_call", "call_id": call["id"], **call["function"]})
+        elif role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message["tool_call_id"],
+                    "output": _responses_content(message["content"]),
+                }
+            )
+        else:
+            raise ValueError(f"Unsupported Responses message role: {role!r}")
+
+    options: dict[str, object] = {"model": params["model"], "input": items}
+    if instructions:
+        options["instructions"] = "\n\n".join(instructions)
+    if tools := params.get("tools"):
+        flat_tools = []
+        for tool in tools:
+            if tool["type"] != "function":
+                raise ValueError("Responses fallback requires function tools")
+            definition = {"type": "function", "strict": True, **tool["function"]}
+            flat_tools.append({k: v for k, v in definition.items() if v is not None})
+        options["tools"] = flat_tools
+    if choice := params.get("tool_choice"):
+        if isinstance(choice, str):
+            options["tool_choice"] = choice
+        elif choice["type"] == "function":
+            options["tool_choice"] = {"type": "function", "name": choice["function"]["name"]}
+        else:
+            raise ValueError(f"Unsupported Responses tool choice: {choice['type']!r}")
+    if fmt := params.get("response_format"):
+        options["text"] = {
+            "format": {"type": "json_schema", **fmt["json_schema"]}
+            if fmt["type"] == "json_schema"
+            else fmt
+        }
+    limit = params.get("max_completion_tokens")
+    if limit is None:
+        limit = params.get("max_tokens")
+    if limit is not None:
+        options["max_output_tokens"] = limit
+    if params.get("temperature") is not None:
+        options["temperature"] = params["temperature"]
+    effort = params.get("reasoning_effort")
+    if effort is not None and effort != "none":
+        options["reasoning"] = {"effort": effort}
+    return cast("ResponseCreateParamsNonStreaming", options)
+
+
+def _as_chat_completion(response: "Response") -> ChatCompletion:
+    calls = []
+    texts = []
+    refusals = []
+    for item in response.output:
+        if item.type == "function_call":
+            calls.append(
+                {
+                    "id": item.call_id,
+                    "type": "function",
+                    "function": {"name": item.name, "arguments": item.arguments},
+                }
+            )
+        elif item.type == "message":
+            for part in item.content:
+                if part.type == "output_text":
+                    texts.append(part.text)
+                elif part.type == "refusal":
+                    refusals.append(part.refusal)
+    reason = "stop"
+    if calls:
+        reason = "tool_calls"
+    elif getattr(response, "status", None) == "incomplete":
+        reason = "length"
+    usage = response.usage
+    return ChatCompletion.model_validate(
+        {
+            "id": response.id,
+            "object": "chat.completion",
+            "created": int(response.created_at),
+            "model": response.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": reason,
+                    "message": {
+                        "role": "assistant",
+                        "content": "".join(texts) or getattr(response, "output_text", None) or None,
+                        "refusal": "".join(refusals) or None,
+                        "tool_calls": calls or None,
+                    },
+                }
+            ],
+            "usage": CompletionUsage(
+                prompt_tokens=usage.input_tokens,
+                completion_tokens=usage.output_tokens,
+                total_tokens=usage.total_tokens,
+            )
+            if usage is not None
+            else None,
+        }
+    )
 
 
 class OpenAIClient:
@@ -202,7 +379,10 @@ class OpenAIClient:
         self._client = client
         self._path = (cache_path or self.settings.openai_cache_path).resolve()
         self._lock = RLock()
-        self._rejected_chat_options: dict[str, set[str]] = {}
+        # None scopes an option to the whole model. A boolean scopes it to the tool mode.
+        self._rejected_chat_options: dict[tuple[str, bool | None], set[str]] = {}
+        self._responses_routes: set[tuple[str, bool]] = set()
+        self._responses_without_temperature: set[str] = set()
         self._usage = TokenUsage(estimated_cost_usd=0.0)
         self._api_calls = self._calls = self._cache_hits = 0
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -360,23 +540,63 @@ class OpenAIClient:
         self, params: CompletionCreateParamsNonStreaming
     ) -> tuple[ChatCompletion, TokenUsage]:
         model = params["model"]
+        model_scope = (model, None)
+        has_tools = bool(params.get("tools"))
+        tool_scope = (model, has_tools)
+        tool_context = has_tools or any(
+            msg["role"] == "tool" or (msg["role"] == "assistant" and msg.get("tool_calls"))
+            for msg in params["messages"]
+        )
+        route_scope = (model, tool_context)
         while True:
             options = params.copy()
             with self._lock:
-                rejected = self._rejected_chat_options.get(model, ())
+                if route_scope in self._responses_routes:
+                    break
+                rejected = self._rejected_chat_options.get(model_scope, ())
                 if "temperature" in rejected:
                     options.pop("temperature", None)
                 if "max_tokens" in rejected and "max_tokens" in options:
                     options["max_completion_tokens"] = options.pop("max_tokens")
+                if tool_context and "reasoning_effort" in self._rejected_chat_options.get(
+                    tool_scope, ()
+                ):
+                    options["reasoning_effort"] = "none"
             try:
                 response = _request(partial(self._client.chat.completions.create, **options))
                 return response, self._record_usage(model, response.usage)
             except APIStatusError as error:
-                name = _rejected_option(error, options)
+                name = _rejected_option(error, options, tool_context=tool_context)
                 if name is None:
                     raise
                 with self._lock:
-                    self._rejected_chat_options.setdefault(model, set()).add(name)
+                    if name == "reasoning_effort" and options.get("reasoning_effort") == "none":
+                        self._responses_routes.add(route_scope)
+                    else:
+                        scope = tool_scope if name == "reasoning_effort" else model_scope
+                        self._rejected_chat_options.setdefault(scope, set()).add(name)
+        return self._send_responses(params)
+
+    def _send_responses(
+        self, params: CompletionCreateParamsNonStreaming
+    ) -> tuple[ChatCompletion, TokenUsage]:
+        model = params["model"]
+        options = _responses_params(params)
+        with self._lock:
+            if model in self._responses_without_temperature:
+                options.pop("temperature", None)
+        while True:
+            try:
+                response = _request(partial(self._client.responses.create, **options))
+                break
+            except APIStatusError as error:
+                if _rejected_option(error, options) != "temperature":
+                    raise
+                options.pop("temperature")
+                with self._lock:
+                    self._responses_without_temperature.add(model)
+        chat = _as_chat_completion(response)
+        return chat, self._record_usage(model, chat.usage)
 
     def _cached_completion(
         self,
@@ -409,6 +629,7 @@ class OpenAIClient:
         tool_choice: ChatCompletionToolChoiceOptionParam | None = None,
         response_format: ResponseFormat | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> ChatResult:
         start = perf_counter()
         params = _chat_params(
@@ -420,6 +641,8 @@ class OpenAIClient:
             params["tool_choice"] = tool_choice
         if response_format is not None:
             params["response_format"] = response_format
+        if reasoning_effort is not None:
+            params["reasoning_effort"] = cast("ReasoningEffort", reasoning_effort)
 
         value, metrics = self._cached_completion(
             start, "chat", params, ChatCompletion, lambda chat: (chat, chat.model_dump_json())

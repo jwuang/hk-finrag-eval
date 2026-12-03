@@ -16,7 +16,8 @@ from typing import Any
 import httpx
 import pytest
 from openai import BadRequestError, OpenAI
-from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+from openai.types.chat import ChatCompletion, ChatCompletionMessageParam, ChatCompletionToolParam
+from openai.types.shared_params import ResponseFormatJSONSchema
 from pydantic import BaseModel, Field, ValidationError
 
 from scripts import check_env
@@ -348,6 +349,352 @@ def test_tool_calls_replay(client: OpenAIClient, api: OfflineAPI) -> None:
     assert second.cache_hit and second.message == first.message
     assert not client.chat_completion(MESSAGES, tools=tools, tool_choice="required").cache_hit
     assert [body["tool_choice"] for _, body in api.requests] == ["auto", "required"]
+
+
+def _reject_chat_tool_reasoning(body: dict[str, Any]) -> httpx.Response:
+    if body.get("reasoning_effort") == "none":
+        message = (
+            "Unsupported value: 'reasoning_effort' does not support 'none' with this model. "
+            "Supported values are: 'low', 'medium', 'high', and 'xhigh'."
+        )
+    else:
+        message = (
+            "Function tools with reasoning_effort are not supported for gpt-6.2-sol in "
+            "/v1/chat/completions. To use function tools, use /v1/responses or set "
+            "reasoning_effort to 'none'."
+        )
+    return httpx.Response(400, json={"error": {"message": message}})
+
+
+def _responses_reply(
+    body: dict[str, Any], output: list[dict[str, Any]], status: str = "completed"
+) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp-test",
+            "object": "response",
+            "model": body["model"],
+            "created_at": 123.0,
+            "status": status,
+            "output": output,
+            "parallel_tool_calls": True,
+            "tools": body.get("tools", []),
+            "tool_choice": body.get("tool_choice", "auto"),
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "total_tokens": 18,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 2},
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize("reject_temperature", [False, True])
+def test_responses_tool_loop_memoization_and_sqlite_replay(
+    reject_temperature: bool, client: OpenAIClient, api: OfflineAPI, sdk: OpenAI, tmp_path: Path
+) -> None:
+    model = "gpt-6.2-sol"
+    messages: list[ChatCompletionMessageParam] = [
+        {"role": "system", "content": "Use the filing."},
+        {"role": "system", "content": "Use the calculator."},
+        *MESSAGES,
+    ]
+    schema = {
+        "type": "object",
+        "properties": {"value": {"type": "number"}},
+        "required": ["value"],
+        "additionalProperties": False,
+    }
+    format_ = ResponseFormatJSONSchema(
+        type="json_schema",
+        json_schema={
+            "name": "amount",
+            "schema": schema,
+            "strict": True,
+        },
+    )
+    tools: list[ChatCompletionToolParam] = [
+        {
+            "type": "function",
+            "function": {"name": "calculate", "description": "Calculate", "parameters": schema},
+        },
+        {"type": "function", "function": {"name": "lookup", "strict": False}},
+    ]
+    calls = [
+        {
+            "type": "function_call",
+            "call_id": "call-a",
+            "name": "calculate",
+            "arguments": '{"value":2}',
+        },
+        {"type": "function_call", "call_id": "call-b", "name": "lookup", "arguments": "{}"},
+    ]
+    final_json = '{"value":2}'
+
+    def respond(path: str, body: dict[str, Any]) -> httpx.Response | None:
+        if path == "chat/completions":
+            if body["model"] == model and body.get("tools"):
+                return _reject_chat_tool_reasoning(body)
+            return None
+        assert path == "responses"
+        if reject_temperature and "temperature" in body:
+            return httpx.Response(
+                422,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: temperature",
+                        "param": "temperature",
+                    }
+                },
+            )
+        followup = body["input"][-1].get("type") == "function_call_output"
+        output = [
+            {
+                "type": "message",
+                "id": "msg-1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": part, "annotations": []}
+                    for part in (['{"value":', "2}"] if followup else ["Calculating."])
+                ],
+            }
+        ]
+        if not followup:
+            output.extend(
+                {**call, "id": f"fc-{i}", "status": "completed"} for i, call in enumerate(calls)
+            )
+        return _responses_reply(body, output)
+
+    api.override = respond
+    first = client.chat_completion(
+        messages,
+        model=model,
+        tools=tools,
+        tool_choice="required",
+        max_tokens=80,
+        response_format=format_,
+    )
+    assert first.finish_reason == "tool_calls" and first.content == "Calculating."
+    assert first.message.tool_calls and [tc.id for tc in first.message.tool_calls] == [
+        "call-a",
+        "call-b",
+    ]
+    assert [body.get("reasoning_effort") for _, body in api.requests[:2]] == [None, "none"]
+    initial_paths = ["chat/completions"] * 2 + ["responses"] * (1 + int(reject_temperature))
+    assert [path for path, _ in api.requests] == initial_paths
+    expected = {
+        "model": model,
+        "instructions": "Use the filing.\n\nUse the calculator.",
+        "input": MESSAGES,
+        "tools": [
+            {
+                "type": "function",
+                "name": "calculate",
+                "description": "Calculate",
+                "parameters": schema,
+                "strict": True,
+            },
+            {"type": "function", "name": "lookup", "strict": False},
+        ],
+        "tool_choice": "required",
+        "text": {"format": {"type": "json_schema", **format_["json_schema"]}},
+        "max_output_tokens": 80,
+    }
+    assert api.requests[2][1] == {**expected, "temperature": 0.0}
+    if reject_temperature:
+        assert api.requests[3][1] == expected
+
+    history: list[ChatCompletionMessageParam] = [
+        *messages,
+        first.message.model_dump(mode="json", exclude_none=True),
+        {"role": "tool", "tool_call_id": "call-a", "content": "2"},
+        {"role": "tool", "tool_call_id": "call-b", "content": "done"},
+    ]
+    final = client.chat_completion(history, model=model, response_format=format_)
+    assert (
+        final.content == final_json
+        and final.finish_reason == "stop"
+        and not final.message.tool_calls
+    )
+    assert len(api.requests) == len(initial_paths) + 1
+    path, body = api.requests[-1]
+    assert path == "responses" and "tools" not in body and "tool_choice" not in body
+    assert body["input"] == [
+        *MESSAGES,
+        {"role": "assistant", "content": "Calculating."},
+        *calls,
+        {"type": "function_call_output", "call_id": "call-a", "output": "2"},
+        {"type": "function_call_output", "call_id": "call-b", "output": "done"},
+    ]
+    assert body["text"] == expected["text"] and ("temperature" in body) == (not reject_temperature)
+    for result in (first, final):
+        assert not result.cache_hit
+        assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (11, 7, 18)
+        assert result.estimated_cost_usd == pytest.approx((11 * 3 + 7 * 9) / 1e6)
+    assert client.session_usage.api_calls == 2 and client.session_usage.total_tokens == 36
+
+    db_path = tmp_path / "cache.db"
+    with closing(sqlite3.connect(db_path)) as db:
+        rows = db.execute("SELECT response_json FROM openai_cache ORDER BY rowid").fetchall()
+    saved = [ChatCompletion.model_validate_json(row[0]) for row in rows]
+    assert [c.choices[0].message for c in saved] == [first.message, final.message]
+    for chat in saved:
+        assert chat.usage and chat.usage.total_tokens == 18
+        assert chat.id == "resp-test" and chat.created == 123 and chat.model == model
+        assert ChatCompletion.model_validate_json(chat.model_dump_json()) == chat
+    with OpenAIClient(client.settings, client=sdk, cache_path=db_path) as reopened:
+        a = reopened.chat_completion(
+            messages,
+            model=model,
+            tools=tools,
+            tool_choice="required",
+            max_tokens=80,
+            response_format=format_,
+        )
+        b = reopened.chat_completion(history, model=model, response_format=format_)
+        assert (
+            a.cache_hit and b.cache_hit and [a.message, b.message] == [first.message, final.message]
+        )
+        assert reopened.session_usage.api_calls == reopened.session_usage.total_tokens == 0
+    assert len(api.requests) == len(initial_paths) + 1
+
+    client.chat_completion(
+        MESSAGES,
+        model=model,
+        tools=tools,
+        response_format={"type": "json_object"},
+        reasoning_effort="low",
+        tool_choice={"type": "function", "function": {"name": "calculate"}},
+    )
+    assert len(api.requests) == len(initial_paths) + 2
+    path, fresh = api.requests[-1]
+    assert path == "responses" and "instructions" not in fresh and "reasoning_effort" not in fresh
+    assert fresh["text"] == {"format": {"type": "json_object"}} and fresh["reasoning"] == {
+        "effort": "low"
+    }
+    assert fresh["tool_choice"] == {"type": "function", "name": "calculate"}
+    assert ("temperature" in fresh) == (not reject_temperature)
+    client.chat_completion(MESSAGES, model=model)
+    client.chat_completion(MESSAGES, model="other-model", tools=tools)
+    assert [path for path, _ in api.requests[-2:]] == ["chat/completions", "chat/completions"]
+    assert all(body["temperature"] == 0.0 for _, body in api.requests[-2:])
+
+
+@pytest.mark.parametrize(
+    ("status", "content", "reason", "refusal"),
+    [
+        (
+            "incomplete",
+            [{"type": "output_text", "text": "partial", "annotations": []}],
+            "length",
+            None,
+        ),
+        (
+            "completed",
+            [{"type": "refusal", "refusal": "Missing evidence."}],
+            "stop",
+            "Missing evidence.",
+        ),
+    ],
+)
+def test_responses_preserves_length_and_refusal(
+    status: str,
+    content: list[dict[str, Any]],
+    reason: str,
+    refusal: str | None,
+    client: OpenAIClient,
+    api: OfflineAPI,
+) -> None:
+    def respond(path: str, body: dict[str, Any]) -> httpx.Response:
+        if path == "chat/completions":
+            return _reject_chat_tool_reasoning(body)
+        assert path == "responses" and "reasoning" not in body
+        return _responses_reply(
+            body,
+            [
+                {
+                    "type": "message",
+                    "id": "msg",
+                    "role": "assistant",
+                    "status": status,
+                    "content": content,
+                }
+            ],
+            status,
+        )
+
+    api.override = respond
+    result = client.chat_completion(
+        MESSAGES,
+        tools=[{"type": "function", "function": {"name": "calc"}}],
+        reasoning_effort="none",
+    )
+    assert [path for path, _ in api.requests] == ["chat/completions", "responses"]
+    assert result.finish_reason == reason and result.message.refusal == refusal
+    assert result.content == (None if refusal else "partial")
+
+
+def test_chat_tool_history_stays_on_chat_when_none_works(
+    client: OpenAIClient, api: OfflineAPI
+) -> None:
+    def respond(path: str, body: dict[str, Any]) -> httpx.Response | None:
+        assert path == "chat/completions"
+        if body.get("tools") and body.get("reasoning_effort") != "none":
+            return _reject_chat_tool_reasoning(body)
+        return None
+
+    api.override = respond
+    first = client.chat_completion(
+        MESSAGES, tools=[{"type": "function", "function": {"name": "calculate"}}]
+    )
+    final = client.chat_completion(
+        [
+            *MESSAGES,
+            first.message.model_dump(mode="json", exclude_none=True),
+            {"role": "tool", "tool_call_id": "call_1", "content": "2"},
+        ]
+    )
+    assert final.content == "OK"
+    assert [body.get("reasoning_effort") for _, body in api.requests] == [None, "none", None]
+
+
+def test_responses_propagates_unrelated_errors_and_only_caches_success(
+    client: OpenAIClient, api: OfflineAPI
+) -> None:
+    tools: list[ChatCompletionToolParam] = [{"type": "function", "function": {"name": "calculate"}}]
+
+    def reject(path: str, body: dict[str, Any]) -> httpx.Response:
+        if path == "chat/completions":
+            return _reject_chat_tool_reasoning(body)
+        assert path == "responses"
+        return httpx.Response(400, json={"error": {"message": "Invalid input", "param": "input"}})
+
+    api.override = reject
+    with pytest.raises(BadRequestError, match="Invalid input"):
+        client.chat_completion(MESSAGES, tools=tools)
+    assert [p for p, _ in api.requests] == ["chat/completions", "chat/completions", "responses"]
+    assert client.session_usage.api_calls == 0
+
+    api.override = lambda path, body: _responses_reply(
+        body,
+        [
+            {
+                "type": "function_call",
+                "call_id": "call-retry",
+                "arguments": "{}",
+                "name": "calculate",
+            }
+        ],
+    )
+    result = client.chat_completion(MESSAGES, tools=tools)
+    assert result.finish_reason == "tool_calls" and result.content is None and not result.cache_hit
+    assert client.chat_completion(MESSAGES, tools=tools).cache_hit
+    assert len(api.requests) == 4 and api.requests[-1][0] == "responses"
+    assert api.requests[-1][1]["temperature"] == 0.0
 
 
 def test_embeddings_only_bill_unique_misses_and_restore_order(
