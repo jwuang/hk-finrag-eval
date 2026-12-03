@@ -176,7 +176,14 @@ class OpenAIClient:
         prices_per_million: Mapping[str, tuple[float, float]] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
-        self._prices = {"text-embedding-3-small": (0.02, 0.0), **(prices_per_million or {})}
+        self._prices = {
+            "text-embedding-3-small": (0.02, 0.0),
+            "text-embedding-3-large": (0.13, 0.0),
+            "gpt-6-luna": (0.10, 0.50),
+            "gpt-6.2-sol": (2.00, 10.00),
+            "gpt-6.2-astra": (8.00, 40.00),
+            **(prices_per_million or {}),
+        }
         if any(
             len(pair) != 2 or any(r < 0 or not math.isfinite(r) for r in pair)
             for pair in self._prices.values()
@@ -195,6 +202,7 @@ class OpenAIClient:
         self._client = client
         self._path = (cache_path or self.settings.openai_cache_path).resolve()
         self._lock = RLock()
+        self._rejected_chat_options: dict[str, set[str]] = {}
         self._usage = TokenUsage(estimated_cost_usd=0.0)
         self._api_calls = self._calls = self._cache_hits = 0
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -351,19 +359,24 @@ class OpenAIClient:
     def _send_chat(
         self, params: CompletionCreateParamsNonStreaming
     ) -> tuple[ChatCompletion, TokenUsage]:
-        options = params.copy()
+        model = params["model"]
         while True:
-            try:
-                response = _request(lambda: self._client.chat.completions.create(**options))
-                return response, self._record_usage(params["model"], response.usage)
-            except APIStatusError as error:
-                rejected = _rejected_option(error, options)
-                if rejected == "temperature":
-                    del options["temperature"]
-                elif rejected == "max_tokens":
+            options = params.copy()
+            with self._lock:
+                rejected = self._rejected_chat_options.get(model, ())
+                if "temperature" in rejected:
+                    options.pop("temperature", None)
+                if "max_tokens" in rejected and "max_tokens" in options:
                     options["max_completion_tokens"] = options.pop("max_tokens")
-                else:
+            try:
+                response = _request(partial(self._client.chat.completions.create, **options))
+                return response, self._record_usage(model, response.usage)
+            except APIStatusError as error:
+                name = _rejected_option(error, options)
+                if name is None:
                     raise
+                with self._lock:
+                    self._rejected_chat_options.setdefault(model, set()).add(name)
 
     def _cached_completion(
         self,
