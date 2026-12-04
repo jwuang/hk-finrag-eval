@@ -440,13 +440,32 @@ def test_locust_response_accounting_and_quitting_summary(workload, monkeypatch, 
 
 def test_container_configuration() -> None:
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    lines = dockerfile.splitlines()
+    cache_dir = "/home/finrag/.cache/huggingface"
+    assert any(
+        "install -d -o finrag -g finrag" in line and cache_dir in line.split()
+        for line in dockerfile.replace("\\\n", " ").splitlines()
+    )
+    assert "USER finrag" in lines
     assert "FROM python:3.12-slim" in dockerfile and "WORKDIR /app" in dockerfile
-    assert "--torch-backend=cpu" in dockerfile and "EXPOSE 8000" in dockerfile
-    assert "HEALTHCHECK " in dockerfile and "/health" in dockerfile
-    assert json.loads(dockerfile.splitlines()[-1].removeprefix("CMD ")) == [
+    assert "ARG TORCH_BACKEND=cpu" in lines
+    assert 'ARG TORCH_INDEX_URL=""' in lines
+    assert (
+        'RUN if [ -n "${TORCH_INDEX_URL}" ]; then '
+        "UV_HTTP_TIMEOUT=180 uv pip install --system --no-cache "
+        '--index-strategy unsafe-best-match --extra-index-url "${TORCH_INDEX_URL}" -r pyproject.toml; '
+        "else UV_HTTP_TIMEOUT=180 uv pip install --system --no-cache "
+        '--torch-backend="${TORCH_BACKEND}" -r pyproject.toml; fi'
+    ) in " ".join(dockerfile.replace("\\\n", " ").split())
+    assert "EXPOSE 8000" in lines
+    healthcheck = next(line for line in lines if line.startswith("HEALTHCHECK "))
+    assert "--start-period=300s" in healthcheck.split() and "/health" in dockerfile
+    assert json.loads(lines[-1].removeprefix("CMD ")) == [
         "uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000",
     ]
-    services = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())["services"]
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    assert "hf_cache" in compose["volumes"]
+    services = compose["services"]
     assert set(services) == {"redis", "api"}
     assert services["redis"]["image"] == "redis:7-alpine"
     assert services["redis"]["healthcheck"]["test"] == ["CMD", "redis-cli", "ping"]
@@ -454,4 +473,30 @@ def test_container_configuration() -> None:
     assert api["build"] == "." and "8000:8000" in api["ports"] and ".env" in api["env_file"]
     assert api["environment"]["REDIS_URL"] == "redis://redis:6379/0"
     assert api["depends_on"]["redis"]["condition"] == "service_healthy"
-    assert {"./data:/app/data", "./results:/app/results"} <= set(api["volumes"])
+    assert {
+        "./data:/app/data", "./results:/app/results", f"hf_cache:{cache_dir}",
+    } <= set(api["volumes"])
+
+
+def test_gpu_compose_overlay() -> None:
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.gpu.yml").read_text())
+    assert set(compose["services"]) == {"api"}
+    api = compose["services"]["api"]
+    assert api["build"]["context"] == "."
+    assert api["build"]["args"]["TORCH_BACKEND"] == "${TORCH_BACKEND:-cu126}"
+    assert api["environment"]["RERANKER_MODEL"] == "${RERANKER_MODEL:-auto}"
+    assert api["deploy"]["resources"]["reservations"]["devices"] == [
+        {"driver": "nvidia", "count": 1, "capabilities": ["gpu"]},
+    ]
+
+
+def test_dockerignore_excludes_local_inputs() -> None:
+    rules = [
+        line for line in (REPO_ROOT / ".dockerignore").read_text().splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert rules[0] == "**"
+    assert {".env", ".env.*", ".venv", "data", "results"} <= {rule.rstrip("/") for rule in rules}
+    assert {rule for rule in rules if rule.startswith("!")} == {
+        "!pyproject.toml", "!src/**/*.py", "!eval/**/*.py",
+    }

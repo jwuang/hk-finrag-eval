@@ -1,0 +1,26 @@
+# Only the package metadata and Python sources are needed by COPY.
+**
+!pyproject.toml
+!src/**/*.py
+!eval/**/*.py
+
+.git
+.venv
+.env
+.env.*
+data/
+results/
+tests/
+scripts/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+PLAN.md
+uv.lock
+README.md
+
+# Keep hidden files and their contents out of source packages too.
+**/.*
+**/.*/**

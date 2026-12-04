@@ -465,9 +465,20 @@ def test_cross_encoder_scores_original_query_exactly_once_and_limits_window() ->
     assert 0 < extreme[1].score < extreme[0].score < 1
 
 
-def test_lazy_model_selects_device_and_requests_raw_logits(
+@pytest.mark.parametrize(
+    ("device", "model_name", "batch_size"),
+    [
+        ("cpu", "BAAI/bge-reranker-base", 4),
+        ("cuda", "BAAI/bge-reranker-v2-m3", 16),
+        ("mps", "BAAI/bge-reranker-v2-m3", 16),
+    ],
+)
+def test_lazy_model_selects_device_and_batch_size_and_requests_raw_logits(
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    model_name: str,
+    batch_size: int,
 ) -> None:
     settings.reranker_model = "auto"
     identity = object()
@@ -475,13 +486,14 @@ def test_lazy_model_selects_device_and_requests_raw_logits(
     model.return_value.predict.return_value = [0]
     monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=model))
     monkeypatch.setitem(sys.modules, "torch.nn", SimpleNamespace(Identity=lambda: identity))
-    monkeypatch.setattr(reranker, "detect_device", lambda: "mps")
+    monkeypatch.setattr(reranker, "detect_device", lambda: device)
     encoder = CrossEncoderReranker()
     assert encoder.rerank("q", []) == []
     model.assert_not_called()
     for _ in range(2):
         assert encoder.rerank("q", ranking(1))[0].score == 0.5
-    model.assert_called_once_with("BAAI/bge-reranker-v2-m3", device="mps", activation_fn=identity)
+    model.assert_called_once_with(model_name, device=device, activation_fn=identity)
+    assert model.return_value.predict.call_args.kwargs["batch_size"] == batch_size
 
 
 def test_abbreviation_expansion_and_multi_hop_detection() -> None:

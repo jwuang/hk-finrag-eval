@@ -61,7 +61,8 @@ class CrossEncoderReranker:
                 name = resolve_reranker_model(get_settings().reranker_model, device)
                 # Request logits explicitly. Single-label CrossEncoders can default to sigmoid.
                 model = CrossEncoder(name, device=device, activation_fn=Identity())
-                self._scorer = partial(model.predict, batch_size=4, show_progress_bar=False)
+                batch_size = 4 if device == "cpu" else 16
+                self._scorer = partial(model.predict, batch_size=batch_size, show_progress_bar=False)
             return self._scorer
 
     def rerank(

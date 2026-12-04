@@ -21,3 +21,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./results:/app/results
+      - hf_cache:/home/finrag/.cache/huggingface
+
+volumes:
+  hf_cache:

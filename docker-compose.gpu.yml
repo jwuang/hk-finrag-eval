@@ -1,0 +1,16 @@
+services:
+  api:
+    build:
+      context: .
+      args:
+        # Select CUDA wheels explicitly because the build cannot detect the host driver.
+        TORCH_BACKEND: "${TORCH_BACKEND:-cu126}"
+    environment:
+      RERANKER_MODEL: "${RERANKER_MODEL:-auto}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
