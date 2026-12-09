@@ -43,10 +43,21 @@ def _sigmoid(logit: float) -> float:
 class CrossEncoderReranker:
     """Score only the leading candidates. An injected scorer must return raw logits."""
 
-    def __init__(self, *, top_n: int = 20, scorer: Scorer | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        top_n: int = 20,
+        scorer: Scorer | None = None,
+        model_name: str | None = None,
+        batch_size: int | None = None,
+    ) -> None:
         if top_n < 1:
             raise ValueError("top_n must be positive")
+        if batch_size is not None and batch_size < 1:
+            raise ValueError("batch_size must be positive")
         self.top_n = top_n
+        self.model_name = model_name
+        self.batch_size = batch_size
         self._scorer = scorer
         self._load_lock = Lock()
         self._infer_lock = Lock()
@@ -58,10 +69,15 @@ class CrossEncoderReranker:
                 from torch.nn import Identity
 
                 device = detect_device()
-                name = resolve_reranker_model(get_settings().reranker_model, device)
+                configured = (
+                    self.model_name if self.model_name is not None else get_settings().reranker_model
+                )
+                name = resolve_reranker_model(configured, device)
                 # Request logits explicitly. Single-label CrossEncoders can default to sigmoid.
                 model = CrossEncoder(name, device=device, activation_fn=Identity())
-                batch_size = 4 if device == "cpu" else 16
+                batch_size = (
+                    self.batch_size if self.batch_size is not None else (4 if device == "cpu" else 16)
+                )
                 self._scorer = partial(model.predict, batch_size=batch_size, show_progress_bar=False)
             return self._scorer
 

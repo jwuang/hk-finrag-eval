@@ -352,17 +352,47 @@ def test_sampler_covers_both_benchmarks_and_replays_real_paraphrases(workload, t
     assert len(partial) == 60 + len(examples["hkex_verified.jsonl"])
 
 
+def test_sampler_replays_only_hot_originals_when_paraphrases_are_disabled(workload) -> None:
+    questions = workload.load_questions()
+    hot = {
+        question: paraphrase
+        for pairs in workload.BENCHMARK_EXAMPLES.values()
+        for question, paraphrase in pairs.items()
+        if paraphrase
+    }
+    sampler = workload.QuerySampler(questions, include_paraphrases=False)
+    emitted = [sampler.next_question() for _ in range(200)]
+    assert set(emitted) == set(questions)
+    assert set(emitted).isdisjoint(hot.values())
+    seen = set()
+    replays = []
+    for query in emitted:
+        if query in seen:
+            replays.append(query)
+        seen.add(query)
+    assert len(replays) == 60 and set(replays) <= hot.keys()
+
+    default_sampler = workload.QuerySampler(questions)
+    default_emitted = [default_sampler.next_question() for _ in range(200)]
+    assert list(dict.fromkeys(q for q in emitted if q in hot)) == list(
+        dict.fromkeys(q for q in default_emitted if q in hot)
+    )
+
+
 def test_load_settings_defaults_and_uncached_overrides(workload, monkeypatch, tmp_path) -> None:
     settings = workload.LoadSettings()
     assert (settings.version, settings.use_cache, settings.mode) == ("v4", True, "v4_cached")
     assert settings.output_csv == Settings.results_dir / "load_test_stats.csv"
     assert settings.request_timeout == 360
+    assert settings.include_paraphrases is True
     monkeypatch.setenv("LOAD_TEST_VERSION", "v3")
     monkeypatch.setenv("LOAD_TEST_USE_CACHE", "false")
+    monkeypatch.setenv("LOAD_TEST_INCLUDE_PARAPHRASES", "false")
     monkeypatch.setenv("LOAD_TEST_REQUEST_TIMEOUT", "75")
     monkeypatch.setenv("LOAD_TEST_OUTPUT_CSV", str(tmp_path / "override.csv"))
     settings = workload.LoadSettings()
     assert (settings.version, settings.use_cache, settings.mode) == ("v3", False, "v3_uncached")
+    assert settings.include_paraphrases is False
     assert settings.request_timeout == 75 and settings.output_csv == tmp_path / "override.csv"
     monkeypatch.setenv("LOAD_TEST_MODE_LABEL", "baseline")
     assert workload.LoadSettings().mode == "baseline"

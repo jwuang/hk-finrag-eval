@@ -59,13 +59,13 @@ def load_questions(directory: Path = Settings.benchmarks_dir) -> list[str]:
 
 
 class QuerySampler:
-    def __init__(self, questions: Sequence[str]) -> None:
+    def __init__(self, questions: Sequence[str], *, include_paraphrases: bool = True) -> None:
         if not questions:
             raise ValueError("The benchmark contains no questions")
         self._random = random.Random(42)  # Comparable request sequences in both cache modes.
         self._questions = list(questions)
         self._hot = {
-            question: paraphrase
+            question: (paraphrase if include_paraphrases else question)
             for pairs in BENCHMARK_EXAMPLES.values()
             for question, paraphrase in pairs.items()
             if paraphrase and question in questions
@@ -96,6 +96,7 @@ class LoadSettings(BaseSettings):
 
     version: PipelineVersion = PipelineVersion.V4
     use_cache: bool = True
+    include_paraphrases: bool = True
     mode_label: str | None = None
     output_csv: Path = Settings.results_dir / "load_test_stats.csv"
     request_timeout: float = Field(default=360.0, gt=0, allow_inf_nan=False)
@@ -116,7 +117,9 @@ class LoadRun:
 @events.test_start.add_listener
 def start_run(environment: Environment, **_: Any) -> None:
     settings = LoadSettings()
-    environment.finrag = LoadRun(settings, QuerySampler(load_questions()))
+    environment.finrag = LoadRun(
+        settings, QuerySampler(load_questions(), include_paraphrases=settings.include_paraphrases)
+    )
     # Locust otherwise kills in-flight cold queries at the 60s cutoff, censoring the tail.
     if not environment.stop_timeout:
         environment.stop_timeout = settings.request_timeout

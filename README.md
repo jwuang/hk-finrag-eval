@@ -112,6 +112,40 @@ Among the measured cold versions, v2 had both the lowest mean latency and the hi
 
 **Memory.** The CPU scorer uses `batch_size=4`, and the container sets `MALLOC_ARENA_MAX=2`. In a separate local startup check, RSS readings from `/proc/self/smaps_rollup` immediately before and after the Qdrant heap trim showed **~1.0 GiB** reclaimed. The service also calls glibc's `malloc_trim` after each cold v3/v4 rerank while holding the cold lock. Both Locust modes completed on the 7.6 GiB host with 0 failures. [Heap-trim implementation](src/retrieval/vector_store.py) · [Load results](results/load_test_stats.csv)
 
+## GPU follow-up: long-context reranking and Redis 7 serving
+
+Using the exact same cached embeddings and completions (`0` live OpenAI API calls) on an **NVIDIA GeForce RTX 4060 Laptop GPU** (`8,188 MiB` VRAM, `batch_size=16`), follow-up experiments tested the 512-token truncation hypothesis and verified containerized serving with real **Redis 7**.
+
+### Long-context reranker ablation (Layer 1 retrieval)
+
+Running [the reranker comparison script](eval/compare_rerankers.py) (`--check-trace-parity`) across all 140 benchmark queries reproduced `140/140` exact top-5 chunk IDs for `BAAI/bge-reranker-base` (`v3_base`) relative to the CPU `v4` traces, and scored the identical top-20 hybrid RRF candidate pool with the 8,192-token `BAAI/bge-reranker-v2-m3` (`v3_m3`). [GPU comparison report](results/gpu_reranker_comparison.md) · [Source CSV](results/gpu_reranker_comparison.csv)
+
+| Combined (140 queries) | Reranker / Hardware | Page R@5 | Page R@10 | MRR@5 | NDCG@5 | Rerank P50 (ms) | Retrieval P50 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `v2` | None · Hybrid RRF (CPU) | 0.649 | 0.798 | 0.489 | 0.495 | N/A | 579.699 |
+| `v3_base` | `bge-reranker-base` (RTX 4060, bs=16) | 0.569 | 0.758 | 0.422 | 0.426 | 445.407 | 1,118.405 |
+| `v3_m3` | `bge-reranker-v2-m3` (RTX 4060, bs=16) | **0.677** | **0.819** | **0.547** | **0.548** | 2,120.714 | 2,868.908 |
+
+- **Truncation hypothesis confirmed.** Replacing the 512-token `bge-reranker-base` with the 8,192-token `bge-reranker-v2-m3` raised Combined Page R@5 from **0.569** to **0.677** (+10.9 percentage points, also beating `v2`'s **0.649**), Page R@10 from **0.758** to **0.819**, MRR@5 from **0.422** to **0.547**, and NDCG@5 from **0.426** to **0.548**.
+- **Numerical tables gain the most.** On `numerical_reasoning` (54 queries), Page R@5 rose from **0.435** (`v3_base`) to **0.639** (`v3_m3`), including a jump from **0.450** to **0.717** on FinanceBench numerical queries. Retrieval timings exclude query embedding and include query expansion + pool retrieval + reranking.
+
+### GPU Docker Compose + real Redis 7 serving
+
+Deploying [docker-compose.yml](docker-compose.yml) with [docker-compose.gpu.yml](docker-compose.gpu.yml) (`RERANKER_MODEL=BAAI/bge-reranker-base`, `torch 2.14.1+cu126`, `redis:7-alpine`) passed end-to-end verification:
+- `GET /health` reported `"ready": true` and `"cache_backend": "redis"` with both `redis` and `api` containers healthy.
+- On `POST /v1/query` (`version="v4"`, `use_cache=true`), the cold HSBC FY2025 net interest income query returned `cache_hit: false`, `numeric_value: 34794.0` in `9,517.8 ms`, and its natural paraphrase (`"What was HSBC Holdings' consolidated net interest income for FY 2025, in US$ millions?"`) returned `cache_hit: true`, `numeric_value: 34794.0` in `3.23 ms` (`redis-cli DBSIZE = 2`).
+
+Under the same `-u 10 -r 2 -t 60s` Locust concurrency workload against GPU Docker + Redis 7 (`FLUSHDB` before each run), `v4_gpu_uncached` used `LOAD_TEST_INCLUDE_PARAPHRASES=false` so all uncached replays stayed within the 140 cached completions (`0` API calls), while `v4_gpu_cached` ran the full default paraphrase mix against Redis 7. [Locust results](results/load_test_stats.csv)
+
+| Mode | Hardware / Cache | Completed | Failures | HTTP 5xx | Cache hit rate | P50 (ms) | P95 (ms) | Mean (ms) | Requests/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v4_uncached` | CPU · disabled | 12 | 0 | 0 | 0.0% | 136,000 | 194,000 | 121,914 | 0.049 |
+| `v4_cached` | CPU · fakeredis | 14 | 0 | 0 | 28.6% | 114,000 | 142,896 | 92,653 | 0.074 |
+| `v4_gpu_uncached` | RTX 4060 · disabled | 36 | 0 | 0 | 0.0% | 22,000 | 30,000 | 20,054 | 0.403 |
+| `v4_gpu_cached` | RTX 4060 · Redis 7 | 44 | 0 | 0 | 29.5% | 15,000 | 33,000 | 16,105 | 0.476 |
+
+Moving `v4` reranking to the RTX 4060 cut uncached median latency from **136,000 ms** to **22,000 ms** (**6.18x** lower) and raised throughput from **0.049** to **0.403 req/s** (**8.20x**). Enabling the Redis 7 semantic cache on GPU further reduced median latency by **31.8%** (**22,000 ms** → **15,000 ms**), reduced mean latency by **19.7%** (**20,054 ms** → **16,105 ms**), and raised throughput by **18.1%** (**0.403** → **0.476 req/s**, **0** failures / **0** HTTP 5xx, `redis-cli DBSIZE = 21`).
+
 ## Quickstart & reproducibility
 
 From the repository root, install the locked environment and create a local configuration if needed.
@@ -156,8 +190,12 @@ do
 done
 ```
 
-To serve the same prepared data with Redis, stop the local API and start Compose. The Dockerfile and Compose configuration have been statically validated. Building and running the services requires an active Docker daemon.
+To serve the same prepared data with Redis 7, stop the local API and start Compose (add `-f docker-compose.gpu.yml` on NVIDIA hosts; both CPU and GPU Compose configs have been validated).
 
 ```sh
-docker compose up --build
+# CPU stack
+docker compose up -d --build
+
+# NVIDIA GPU stack (set RERANKER_MODEL=BAAI/bge-reranker-base for zero-cost cache replay, or auto for bge-reranker-v2-m3)
+RERANKER_MODEL=BAAI/bge-reranker-base docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
