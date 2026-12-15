@@ -17,9 +17,9 @@ from typing import Any, Protocol
 import pymupdf
 from pydantic import BaseModel
 
-from eval.extract_hkex_pages import parse_filename
 from src.config import get_settings
 from src.schemas import Chunk, FiscalYear, NonEmpty
+from src.utils.filings import parse_filename
 
 CORPORA = ("financebench", "hkex")
 FINANCE_NAME = re.compile(r"(.+?)_(\d{4})(?:Q[1-4])?_(.+)", re.IGNORECASE)

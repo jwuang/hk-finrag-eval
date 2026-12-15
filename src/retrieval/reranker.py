@@ -16,8 +16,6 @@ from threading import Lock
 
 from pydantic import BaseModel
 
-from eval.metrics import compute_retrieval_metrics
-from eval.validate_benchmark import read_samples
 from src.config import get_settings
 from src.retrieval.hybrid_retriever import (
     HybridRetriever,
@@ -28,6 +26,7 @@ from src.retrieval.hybrid_retriever import (
 from src.retrieval.vector_store import V1_COLLECTION, V2_COLLECTION, VectorStore
 from src.schemas import EvalSample, QuestionCategory, RetrievalResult
 from src.utils.device import detect_device, resolve_reranker_model
+from src.utils.filings import read_samples
 from src.utils.openai_client import OpenAIClient
 
 Scorer = Callable[[list[tuple[str, str]]], Iterable[float]]
@@ -259,6 +258,8 @@ def smoke_eval(
     hybrid: HybridRetriever,
     reranker: CrossEncoderReranker,
 ) -> None:
+    from eval.metrics import compute_retrieval_metrics
+
     expander = FinancialQueryExpander(use_llm_expansion=False)
     scores: dict[str, dict[str, list[float]]] = {v: defaultdict(list) for v in ("v1", "v2", "v3")}
     for sample in samples:

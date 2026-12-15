@@ -206,6 +206,35 @@ def test_undefined_cosine(
         cache.lookup(QUESTION, vector, KEY)
 
 
+def test_ttl_seconds_sets_partition_expiry(db: fakeredis.FakeRedis, response: QueryResponse) -> None:
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        SemanticCache(redis_client=db, ttl_seconds=0)
+    with patch.object(db, "expire", wraps=db.expire) as expire:
+        cache = SemanticCache(redis_client=db, ttl_seconds=60)
+        cache.store(QUESTION, [1, 0], KEY, response)
+        expire.assert_called_once()
+        assert expire.call_args.args[1] == 60
+        assert cache.lookup(QUESTION, [1, 0], KEY).cache_hit
+
+
+def test_runtime_redis_errors_degrade_gracefully(
+    response: QueryResponse, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken = Mock(spec=redis.Redis)
+    broken.hset.side_effect = redis.ConnectionError("lost redis")
+    broken.hget.side_effect = redis.ConnectionError("lost redis")
+    broken.hmget.side_effect = redis.ConnectionError("lost redis")
+    broken.scan_iter.side_effect = redis.ConnectionError("lost redis")
+    cache = SemanticCache(redis_client=broken)
+    assert cache.backend == "redis"
+    with caplog.at_level(logging.WARNING):
+        cache.store(QUESTION, [1, 0], KEY, response)
+        assert cache.lookup(QUESTION, [1, 0], KEY) is None
+        assert cache.stats() == {"hits": 0, "misses": 0, "hit_rate": 0.0, "backend": "redis"}
+        cache.clear()
+    assert len(caplog.records) == 4
+
+
 class RetrievalFakes:
     def __init__(self) -> None:
         self.hits = [
@@ -879,3 +908,51 @@ def test_cli_repeated_questions_share_a_pipeline(
     out = capsys.readouterr()
     assert json.loads(out.out) == [r.model_dump(mode="json") for r in answers]
     assert out.err.count("abstained=False") == len(questions)
+
+
+def test_record_miss_false_and_contended_v4_miss_counts_once(
+    db: fakeredis.FakeRedis,
+    retrieval: RetrievalFakes,
+    api: OfflineAPI,
+    client: OpenAIClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = SemanticCache(redis_client=db)
+    assert cache.lookup(QUESTION, [1, 0], KEY, record_miss=False) is None
+    assert cache.stats()["misses"] == 0
+
+    api.override = lambda path, body: (
+        finish(body, answer_json()) if path == "chat/completions" else None
+    )
+    entered, second_missed, release = Barrier(2), Barrier(2), Barrier(2)
+    orig_retrieve = retrieval.hybrid.retrieve_with_meta.side_effect
+    orig_lookup = cache.lookup
+
+    def observe_lookup(*args, **kwargs):
+        res = orig_lookup(*args, **kwargs)
+        if args[0] != QUESTION and kwargs.get("record_miss", True):
+            second_missed.wait(timeout=5)
+        return res
+
+    def slow_retrieve(*args, **kwargs):
+        if not second_missed.broken and args[0] == QUESTION:
+            entered.wait(timeout=5)
+            release.wait(timeout=5)
+        return orig_retrieve(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "lookup", observe_lookup)
+    retrieval.hybrid.retrieve_with_meta.side_effect = slow_retrieve
+    with FinRAGPipeline(
+        openai_client=client,
+        hybrid_retriever=retrieval.hybrid,
+        reranker=retrieval.reranker,
+        semantic_cache=cache,
+    ) as pipeline, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(pipeline.run_with_trace, QUESTION)
+        entered.wait(timeout=5)
+        second = pool.submit(pipeline.run_with_trace, "Different question about revenue?")
+        second_missed.wait(timeout=5)
+        release.wait(timeout=5)
+        assert not first.result(timeout=5).response.cache_hit
+        assert not second.result(timeout=5).response.cache_hit
+    assert cache.stats() == {"hits": 0, "misses": 2, "hit_rate": 0.0, "backend": "fakeredis"}

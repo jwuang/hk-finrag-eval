@@ -182,27 +182,119 @@ def _latency(index: Index) -> Figure:
     return fig
 
 
-def plot_results(summary_csv: Path, charts_dir: Path) -> None:
-    with summary_csv.open(encoding="utf-8", newline="") as source:
-        index = {
-            (r["scope"], r["benchmark"], r["category"], r["version"]): r
-            for r in csv.DictReader(source)
-        }
+_STYLE = {
+    "font.family": "DejaVu Sans",
+    "font.size": 10,
+    "figure.titlesize": 16,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.edgecolor": "#9fa9b0",
+    "axes.labelcolor": "#233444",
+    "grid.color": "#d9dfe3",
+    "grid.linewidth": 0.7,
+    "legend.frameon": False,
+    "savefig.facecolor": "white",
+}
+
+
+def _load_index(path: Path, key_fields: tuple[str, ...]) -> dict[tuple[str, ...], dict[str, str]]:
+    with path.open(encoding="utf-8", newline="") as source:
+        return {tuple(r[field] for field in key_fields): r for r in csv.DictReader(source)}
+
+
+def _gpu_followup(gpu_index: Index, load_index: dict[tuple[str], dict[str, str]]) -> Figure:
+    fig, (ax_left, ax_right) = plt.subplots(
+        1,
+        2,
+        figsize=(13.6, 5.4),
+        layout="constrained",
+        gridspec_kw={"width_ratios": [1.35, 1.0]},
+    )
+
+    variants = (
+        ("v2", "v2 (CPU hybrid RRF)", COLORS[1]),
+        ("v3_base", "v3_base (512 tok)", COLORS[2]),
+        ("v3_m3", "v3_m3 (8,192 tok)", COLORS[0]),
+    )
+    metrics = (
+        ("Page R@5", "page_recall_at_5", "all"),
+        ("Page R@10", "page_recall_at_10", "all"),
+        ("MRR@5", "mrr_at_5", "all"),
+        ("NDCG@5", "ndcg_at_5", "all"),
+        ("Num. R@5", "page_recall_at_5", "numerical_reasoning"),
+    )
+    centers = np.arange(len(metrics))
+    for i, (variant, label, color) in enumerate(variants):
+        values = [
+            _value(gpu_index, metric, variant, category=category) for _, metric, category in metrics
+        ]
+        present = [(x, v) for x, v in zip(centers + (i - 1) * 0.26, values, strict=True) if v is not None]
+        bars = ax_left.bar(
+            [x for x, _ in present], [v for _, v in present], 0.25, color=color, label=label
+        )
+        ax_left.bar_label(bars, labels=[f"{v:.1%}" for _, v in present], padding=2, fontsize=7.5)
+    _score_axis(ax_left, "Mean score")
+    ax_left.set_xticks(centers, [label for label, _, _ in metrics])
+    ax_left.set_title("Long-context reranker ablation (Layer 1 · 140 queries)", loc="left", fontsize=11)
+    ax_left.legend(ncols=3, loc="upper center", bbox_to_anchor=(0.5, -0.11))
+
+    modes = (
+        ("v4_uncached", "CPU\nuncached", "#94A3B8"),
+        ("v4_cached", "CPU\nfakeredis", COLORS[1]),
+        ("v4_gpu_uncached", "RTX 4060\nuncached", COLORS[2]),
+        ("v4_gpu_cached", "RTX 4060\nRedis 7", COLORS[0]),
+    )
+    present_modes = [
+        (mode, label, color, load_index[(mode,)])
+        for mode, label, color in modes
+        if (mode,) in load_index
+    ]
+    x_pos = np.arange(len(present_modes))
+    p50_values = [float(row["p50_ms"]) for _, _, _, row in present_modes]
+    rps_values = [float(row["rps"]) for _, _, _, row in present_modes]
+    bars = ax_right.bar(
+        x_pos,
+        p50_values,
+        0.54,
+        color=[color for _, _, color, _ in present_modes],
+    )
+    ax_right.bar_label(
+        bars,
+        labels=[f"{p50:,.0f} ms\n{rps:.3f} req/s" for p50, rps in zip(p50_values, rps_values, strict=True)],
+        padding=3,
+        fontsize=8.5,
+    )
+    if p50_values:
+        ax_right.set_ylim(0, max(p50_values) * 1.24)
+    ax_right.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:,.0f}"))
+    ax_right.set_ylabel("P50 latency (ms)")
+    ax_right.set_xticks(x_pos, [label for _, label, _, _ in present_modes])
+    ax_right.grid(axis="y")
+    ax_right.set_axisbelow(True)
+    ax_right.set_title("Concurrent v4 serving (-u 10 -r 2 -t 60s)", loc="left", fontsize=11)
+
+    fig.suptitle("GPU follow-up: long-context reranking and Redis 7 serving", x=0.02, ha="left", weight="bold")
+    return fig
+
+
+def plot_gpu_followup(gpu_csv: Path, load_csv: Path, charts_dir: Path) -> Path:
+    gpu_index = _load_index(gpu_csv, ("scope", "benchmark", "category", "variant"))
+    load_index = _load_index(load_csv, ("mode",))
     charts_dir.mkdir(parents=True, exist_ok=True)
-    style = {
-        "font.family": "DejaVu Sans",
-        "font.size": 10,
-        "figure.titlesize": 16,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.edgecolor": "#9fa9b0",
-        "axes.labelcolor": "#233444",
-        "grid.color": "#d9dfe3",
-        "grid.linewidth": 0.7,
-        "legend.frameon": False,
-        "savefig.facecolor": "white",
-    }
-    with plt.rc_context(style):
+    output = charts_dir / "gpu_followup_comparison.png"
+    with plt.rc_context(_STYLE):
+        fig = _gpu_followup(gpu_index, load_index)
+        try:
+            fig.savefig(output, dpi=DPI)
+        finally:
+            plt.close(fig)
+    return output
+
+
+def plot_results(summary_csv: Path, charts_dir: Path) -> None:
+    index = _load_index(summary_csv, ("scope", "benchmark", "category", "version"))
+    charts_dir.mkdir(parents=True, exist_ok=True)
+    with plt.rc_context(_STYLE):
         for name, draw in (
             ("ablation_progression", _progression),
             ("category_breakdown", _categories),
@@ -221,8 +313,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--summary-csv", type=Path, default=Settings.results_dir / "ablation_summary.csv"
     )
     parser.add_argument("--charts-dir", type=Path, default=Settings.results_dir / "charts")
+    parser.add_argument("--gpu-comparison-csv", type=Path, default=None)
+    parser.add_argument("--load-test-csv", type=Path, default=None)
     args = parser.parse_args(argv)
+    if bool(args.gpu_comparison_csv) != bool(args.load_test_csv):
+        parser.error("--gpu-comparison-csv and --load-test-csv must be provided together")
     plot_results(args.summary_csv, args.charts_dir)
+    if args.gpu_comparison_csv is not None and args.load_test_csv is not None:
+        plot_gpu_followup(args.gpu_comparison_csv, args.load_test_csv, args.charts_dir)
 
 
 if __name__ == "__main__":

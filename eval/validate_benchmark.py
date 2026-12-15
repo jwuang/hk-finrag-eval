@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import csv
 import json
-import math
-import operator
 import re
 import sys
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +22,9 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.config import get_settings
+from src.generation.python_sandbox import evaluate_expression as evaluate_formula
 from src.schemas import EvalSample, QuestionCategory
+from src.utils.filings import read_samples
 
 REVIEW_COLUMNS = (
     "id",
@@ -60,11 +59,6 @@ def write_samples(path: Path, samples: Iterable[EvalSample]) -> None:
             out.write(sample.model_dump_json() + "\n")
 
 
-def read_samples(path: Path) -> list[EvalSample]:
-    with path.open(encoding="utf-8") as data:
-        return [EvalSample.model_validate_json(line) for line in data if line.strip()]
-
-
 def mentions_entity_year(question: str, company: str, ticker: str | None, year: int) -> bool:
     if not re.search(rf"(?<!\d){year}(?!\d)", question):
         return False
@@ -82,86 +76,6 @@ def mentions_entity_year(question: str, company: str, ticker: str | None, year: 
         if re.search(rf"(?<!\w){words}(?!\w)", question, re.IGNORECASE):
             return True
     return False
-
-
-def _round(value: float, digits: float = 0.0) -> float:
-    if int(digits) != digits:
-        raise ValueError("round precision must be an integer")
-    return round(value, int(digits))
-
-
-def _cagr(end: float, start: float, years: float) -> float:
-    if years <= 0:
-        raise ValueError("CAGR years must be positive")
-    return (math.pow(end / start, 1 / years) - 1) * 100
-
-
-_BINARY: dict[type[ast.operator], Callable[[float, float], float]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.Pow: math.pow,
-}
-_FUNCTIONS: dict[str, Callable[..., float]] = {
-    "abs": abs,
-    "round": _round,
-    "cagr": _cagr,
-    "yoy_growth": lambda curr, prev: (curr - prev) / prev * 100,
-    "margin_pct": lambda num, denom: num / denom * 100,
-}
-
-
-def evaluate_formula(expression: str) -> float:
-    """Interpret finite scalar arithmetic. Growth rates and margins are percentages."""
-    if not expression.strip() or len(expression) > 1024:
-        raise ValueError("formula is empty or longer than 1024 characters")
-
-    def visit(node: ast.expr) -> float:
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, (int, float))
-            and not isinstance(node.value, bool)
-        ):
-            value = float(node.value)
-        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-            operand = visit(node.operand)
-            value = -operand if isinstance(node.op, ast.USub) else operand
-        elif isinstance(node, ast.BinOp) and type(node.op) in _BINARY:
-            value = _BINARY[type(node.op)](visit(node.left), visit(node.right))
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
-            name = node.func.id
-            args = node.args
-            if name in {"sum", "min", "max"}:
-                if args and isinstance(args[0], (ast.Tuple, ast.List)):
-                    values = [visit(arg) for arg in args[0].elts]
-                    if name == "sum" and len(args) in (1, 2):
-                        value = sum(values, visit(args[1]) if len(args) == 2 else 0.0)
-                    elif name != "sum" and len(args) == 1:
-                        value = (min if name == "min" else max)(values)
-                    else:
-                        raise ValueError(f"invalid {name} arguments")
-                elif name in {"min", "max"} and len(args) >= 2:
-                    value = (min if name == "min" else max)(visit(arg) for arg in args)
-                else:
-                    raise ValueError(f"invalid {name} arguments")
-            elif name in _FUNCTIONS:
-                value = _FUNCTIONS[name](*(visit(arg) for arg in args))
-            else:
-                raise ValueError(f"unsupported function {name}")
-        else:
-            raise ValueError(f"unsupported arithmetic syntax {type(node).__name__}")
-        if not math.isfinite(value):
-            raise ValueError("non-finite arithmetic result")
-        return value
-
-    try:
-        tree = ast.parse(expression.strip(), mode="eval")
-        if sum(1 for _ in ast.walk(tree)) > 128:
-            raise ValueError("formula exceeds 128 syntax nodes")
-        return visit(tree.body)
-    except (ArithmeticError, SyntaxError, TypeError, RecursionError) as exc:
-        raise ValueError(f"invalid formula ({exc})") from exc
 
 
 def _tokens(text: str) -> Counter[str]:

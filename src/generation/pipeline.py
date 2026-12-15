@@ -19,7 +19,6 @@ from openai.types.chat import ChatCompletionAssistantMessageParam, ChatCompletio
 from openai.types.shared_params import ResponseFormatJSONSchema
 from pydantic import BaseModel, ConfigDict, FiniteFloat, TypeAdapter
 
-from eval.metrics import is_clean_refusal, parse_numeric_and_unit
 from src.generation import python_sandbox
 from src.generation.semantic_cache import MetadataKey, SemanticCache
 from src.retrieval.hybrid_retriever import HybridRetriever, QueryMetadata, reciprocal_rank_fusion
@@ -38,6 +37,7 @@ from src.schemas import (
     TokenUsage,
     ToolCallTrace,
 )
+from src.utils.financial_text import is_clean_refusal, parse_numeric_and_unit
 from src.utils.openai_client import EmbeddingResult, OpenAIClient, StructuredResult
 
 
@@ -435,7 +435,7 @@ class FinRAGPipeline:
             # An uncontended miss has already been counted by the backend.
             if cache_key is not None and (cold_in_progress or cache_revision != self._cache_revision):
                 assert semantic_cache is not None
-                cached = semantic_cache.lookup(question, vector, cache_key)
+                cached = semantic_cache.lookup(question, vector, cache_key, record_miss=False)
                 if cached is not None:
                     cached.latency_ms = (perf_counter() - start) * 1000
                     return PipelineTrace(cached, [], routed, None)

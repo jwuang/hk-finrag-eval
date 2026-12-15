@@ -19,6 +19,7 @@ from PIL import Image
 from eval import error_analysis
 from eval import run_ablation as ablation
 from eval.validate_benchmark import write_samples
+from src.config import Settings
 from src.generation import pipeline as generation
 from src.generation.pipeline import FinRAGPipeline, PipelineTrace
 from src.generation.semantic_cache import SemanticCache
@@ -552,6 +553,34 @@ def test_three_300_dpi_figures_with_missing_scores(study, tmp_path, monkeypatch)
             img.verify()
 
 
+def test_gpu_followup_figure_300_dpi(study, tmp_path, monkeypatch):
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl"))
+    from eval import plot_results
+
+    study.run()
+    charts = tmp_path / "charts"
+    plot_results.main(
+        [
+            "--summary-csv",
+            str(study.results / "ablation_summary.csv"),
+            "--charts-dir",
+            str(charts),
+            "--gpu-comparison-csv",
+            str(Settings.results_dir / "gpu_reranker_comparison.csv"),
+            "--load-test-csv",
+            str(Settings.results_dir / "load_test_stats.csv"),
+        ]
+    )
+    gpu_chart = charts / "gpu_followup_comparison.png"
+    assert gpu_chart.is_file()
+    assert gpu_chart.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(gpu_chart) as img:
+        assert min(img.info["dpi"]) >= 300 and min(img.size) >= 1500
+        img.verify()
+    with pytest.raises(SystemExit):
+        plot_results.main(["--gpu-comparison-csv", str(Settings.results_dir / "gpu_reranker_comparison.csv")])
+
+
 def test_warmup_loads_shared_resources_in_stage_order_once(monkeypatch):
     events = []
 
@@ -630,3 +659,20 @@ def test_ten_ranked_hits_one_retrieval_five_generation_contexts(version, client,
                 assert replay.response.cache_hit and replay.response.answer == trace.response.answer
                 retrieval.reranker.rerank.assert_called_once()
         assert [p for p, _ in api.requests] == ["embeddings", "chat/completions"]
+
+
+def test_committed_traces_match_recomputed_deterministic_scores() -> None:
+    traces_dir = Settings.results_dir / "traces"
+    files = sorted(traces_dir.glob("*.jsonl"))
+    assert len(files) == 10
+    for path in files:
+        raw_rows = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        parsed_rows = list(ablation.read_traces(path).values())
+        assert len(raw_rows) == len(parsed_rows)
+        for raw, parsed in zip(raw_rows, parsed_rows, strict=True):
+            for field in ("numeric_accuracy", "refusal_accuracy", "false_refusal"):
+                assert raw.get(field) == getattr(parsed, field)

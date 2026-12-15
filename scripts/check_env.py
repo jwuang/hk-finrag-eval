@@ -35,14 +35,14 @@ CORE_IMPORTS = (
     "fastapi",
     "uvicorn",
     "tenacity",
-    "pandas",
     "matplotlib",
     "locust",
+    "filelock",
+    "requests",
     "pytest",
     "httpx",
     "tqdm",
     "numpy",
-    "typer",
 )
 
 

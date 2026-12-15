@@ -21,14 +21,9 @@ if __package__ in {None, ""}:
 
 from eval.validate_benchmark import atomic_text
 from src.config import configure_logging, get_settings
+from src.utils.filings import parse_filename
 
 log = logging.getLogger(__name__)
-COMPANIES = {
-    "alibaba": ("Alibaba Group", "9988.HK"),
-    "hsbc": ("HSBC Holdings", "0005.HK"),
-    "meituan": ("Meituan", "3690.HK"),
-    "tencent": ("Tencent Holdings", "0700.HK"),
-}
 SECTIONS = {
     "income": r"(?:income statements?|statements? of (?:comprehensive income|income|operations|profit (?:or|and) loss))",
     "balance": r"(?:balance sheets?|statements? of financial position)",
@@ -85,26 +80,6 @@ class ReportPages(BaseModel):
 
 class CoreIndex(BaseModel):
     documents: list[ReportPages]
-
-
-def parse_filename(path: Path) -> tuple[str, str | None, int]:
-    stem = path.stem
-    ticker: str | None = None
-    match = re.fullmatch(r"(.+)-FY(\d{4})-EN", stem, re.IGNORECASE)
-    if match:
-        company, year = match.groups()
-    else:
-        match = re.fullmatch(r"([\w.:-]+?)_(.+)_(\d{4})", stem)
-        if not match:
-            raise ValueError(f"unrecognized HKEX report filename {path.name!r}")
-        ticker, company, year = match.groups()
-        numeric = re.fullmatch(r"(\d+)(?:\.HK)?", ticker, re.IGNORECASE)
-        ticker = f"{int(numeric[1]):04d}.HK" if numeric else ticker.upper()
-    company = " ".join(re.sub(r"[_-]+", " ", company).split())
-    for alias, (official, known_ticker) in COMPANIES.items():
-        if re.match(rf"^{alias}\b", company, re.IGNORECASE) or ticker == known_ticker:
-            return official, ticker or known_ticker, int(year)
-    return company, ticker, int(year)
 
 
 def score_page(page_num: int, text: str) -> CorePage:

@@ -1,6 +1,6 @@
 """Async HTTP service for the shared financial RAG pipeline."""
 
-from array import array
+from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from statistics import fmean
@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -27,12 +28,14 @@ class QueryRequest(BaseModel):
 class _QueryMetrics:
     """Count completed, validated queries. Successful responses supply latency samples."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_latency_samples: int = 10_000) -> None:
+        if max_latency_samples < 1:
+            raise ValueError("max_latency_samples must be positive")
         self._lock = Lock()
         self._by_version = dict.fromkeys(PipelineVersion, 0)
         self._errors = 0
         self._hits = 0
-        self._latencies = array("d")
+        self._latencies: deque[float] = deque(maxlen=max_latency_samples)
 
     def record(self, version: PipelineVersion, response: QueryResponse | None) -> None:
         with self._lock:
@@ -47,7 +50,7 @@ class _QueryMetrics:
         with self._lock:
             by_version = self._by_version.copy()
             errors, hits = self._errors, self._hits
-            latencies = self._latencies[:]
+            latencies = list(self._latencies)
         count = sum(by_version.values())
         p50, p95 = np.percentile(latencies, [50, 95]).tolist() if latencies else (0.0, 0.0)
         return {
@@ -99,13 +102,16 @@ def create_app(
         return response
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "ready": app.state.ready,
-            "cache_backend": app.state.cache.backend,
+    async def health() -> JSONResponse:
+        cache = getattr(app.state, "cache", None)
+        ready = bool(app.state.ready)
+        payload = {
+            "status": "ok" if ready else "starting",
+            "ready": ready,
+            "cache_backend": cache.backend if cache is not None else None,
             "versions": list(PipelineVersion),
         }
+        return JSONResponse(payload, status_code=200 if ready else 503)
 
     @app.get("/metrics")
     def metrics() -> dict[str, Any]:

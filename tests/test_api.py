@@ -96,7 +96,29 @@ def test_default_pipeline_warms_before_ready_and_closes(fake, monkeypatch, versi
         constructor.assert_called_once_with()
         fake.warmup.assert_called_once_with(versions or (PipelineVersion.V4,))
         assert ready_during_warmup == [False]
+    assert app.state.ready is False
     fake.close.assert_called_once_with()
+
+
+def test_health_returns_503_when_not_ready_and_metrics_bounds_latencies(fake) -> None:
+    app = main.create_app(fake)
+    with offline_client(app) as client:
+        app.state.ready = False
+        not_ready = client.get("/health")
+        assert not_ready.status_code == 503
+        assert not_ready.json()["ready"] is False
+        app.state.ready = True
+        assert client.get("/health").status_code == 200
+
+    with pytest.raises(ValueError, match="max_latency_samples"):
+        main._QueryMetrics(max_latency_samples=0)
+    metrics = main._QueryMetrics(max_latency_samples=3)
+    for latency in (10.0, 20.0, 30.0, 40.0):
+        metrics.record(PipelineVersion.V4, QueryResponse(answer="ok", latency_ms=latency))
+    snap = metrics.snapshot()
+    assert snap["request_count"] == 4
+    assert snap["avg_latency_ms"] == pytest.approx(30.0)
+    assert snap["p50_latency_ms"] == pytest.approx(30.0)
 
 
 def test_failed_warmup_releases_pipeline(fake, monkeypatch) -> None:
@@ -273,8 +295,8 @@ def test_overlapping_v4_misses_generate_once(replay: str, monkeypatch: pytest.Mo
         cache = SemanticCache(redis_client=db)
         lookup = cache.lookup
 
-        def observe_lookup(question, vector, key):
-            cached = lookup(question, vector, key)
+        def observe_lookup(question, vector, key, **kwargs):
+            cached = lookup(question, vector, key, **kwargs)
             if cached is None and generating.is_set():
                 waiter_missed.set()
                 if question != QUESTION:

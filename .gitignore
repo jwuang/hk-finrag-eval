@@ -13,3 +13,5 @@ data/qdrant_db/*
 data/raw_pdfs/**/*.pdf
 data/parsed/*.jsonl
 data/parsed/*.json
+PLAN.md
+*.tar.gz

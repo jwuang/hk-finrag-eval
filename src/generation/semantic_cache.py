@@ -53,10 +53,14 @@ class SemanticCache:
         *,
         redis_client: redis.Redis | None = None,
         threshold: float = 0.96,
+        ttl_seconds: int | None = None,
     ) -> None:
         if not -1 <= threshold <= 1:
             raise ValueError("cosine threshold must be between -1 and 1")
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
         self.threshold = threshold
+        self.ttl_seconds = ttl_seconds
         self._owns_client = redis_client is None
         if redis_client is None:
             try:
@@ -89,38 +93,57 @@ class SemanticCache:
         # also works with shared Redis clients configured to decode responses as text.
         packed = b64encode(_unit_vector(query_embedding).tobytes()).decode("ascii")
         entry = packed + "\n" + response.model_dump_json()
-        # One HSET replaces both the vector and its response, including across workers.
-        self._client.hset(_partition(metadata_key), normalized, entry)
+        partition_key = _partition(metadata_key)
+        try:
+            # One HSET replaces both the vector and its response, including across workers.
+            self._client.hset(partition_key, normalized, entry)
+            if self.ttl_seconds is not None:
+                self._client.expire(partition_key, self.ttl_seconds)
+        except (redis.RedisError, OSError) as exc:
+            if self.backend != "redis":
+                raise
+            logger.warning("Redis store failed; skipping cache write: %s", exc)
 
     def lookup(
-        self, query: str, query_embedding: Sequence[float], metadata_key: MetadataKey
+        self,
+        query: str,
+        query_embedding: Sequence[float],
+        metadata_key: MetadataKey,
+        *,
+        record_miss: bool = True,
     ) -> QueryResponse | None:
         start = perf_counter()
         key = _partition(metadata_key)
         vector = _unit_vector(query_embedding)
         packed = b64encode(vector.tobytes())
         normalized = " ".join(query.casefold().split())
-        exact = self._client.hget(key, normalized)
-        if exact is not None:
-            stored, response_json = _unpack(exact)
-            if stored == packed:
-                return self._hit(response_json, start)
+        try:
+            exact = self._client.hget(key, normalized)
+            if exact is not None:
+                stored, response_json = _unpack(exact)
+                if stored == packed:
+                    return self._hit(response_json, start)
 
-        best_score = -math.inf
-        best_response = None
-        for entry in self._client.hvals(key):
-            stored, response_json = _unpack(entry)
-            if stored == packed:
-                return self._hit(response_json, start)
-            candidate = np.frombuffer(b64decode(stored), dtype="<f8")
-            if candidate.size != vector.size:
-                continue
-            score = float(vector @ candidate)
-            if score >= self.threshold and score > best_score:
-                best_score, best_response = score, response_json
-        if best_response is not None:
-            return self._hit(best_response, start)
-        self._client.hincrby(_STATS, "misses", 1)
+            best_score = -math.inf
+            best_response = None
+            for entry in self._client.hvals(key):
+                stored, response_json = _unpack(entry)
+                if stored == packed:
+                    return self._hit(response_json, start)
+                candidate = np.frombuffer(b64decode(stored), dtype="<f8")
+                if candidate.size != vector.size:
+                    continue
+                score = float(vector @ candidate)
+                if score >= self.threshold and score > best_score:
+                    best_score, best_response = score, response_json
+            if best_response is not None:
+                return self._hit(best_response, start)
+            if record_miss:
+                self._client.hincrby(_STATS, "misses", 1)
+        except (redis.RedisError, OSError) as exc:
+            if self.backend != "redis":
+                raise
+            logger.warning("Redis lookup failed; treating as cache miss: %s", exc)
         return None
 
     def _hit(self, response_json: bytes, start: float) -> QueryResponse:
@@ -132,7 +155,13 @@ class SemanticCache:
         return response
 
     def stats(self) -> dict[str, int | float | str]:
-        hits, misses = (int(n or 0) for n in self._client.hmget(_STATS, ["hits", "misses"]))
+        try:
+            hits, misses = (int(n or 0) for n in self._client.hmget(_STATS, ["hits", "misses"]))
+        except (redis.RedisError, OSError) as exc:
+            if self.backend != "redis":
+                raise
+            logger.warning("Redis stats failed; returning empty counters: %s", exc)
+            hits = misses = 0
         return {
             "hits": hits,
             "misses": misses,
@@ -141,9 +170,14 @@ class SemanticCache:
         }
 
     def clear(self) -> None:
-        keys = list(self._client.scan_iter(match=_PREFIX + "*"))
-        if keys:
-            self._client.delete(*keys)
+        try:
+            keys = list(self._client.scan_iter(match=_PREFIX + "*"))
+            if keys:
+                self._client.delete(*keys)
+        except (redis.RedisError, OSError) as exc:
+            if self.backend != "redis":
+                raise
+            logger.warning("Redis clear failed; skipping cache clear: %s", exc)
 
     def close(self) -> None:
         if self._owns_client:

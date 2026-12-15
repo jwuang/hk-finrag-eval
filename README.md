@@ -1,6 +1,6 @@
 # HK-FinRAG
 
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue) ![FastAPI](https://img.shields.io/badge/API-FastAPI-teal) ![Qdrant](https://img.shields.io/badge/Vector_search-Qdrant-crimson) ![OpenAI](https://img.shields.io/badge/Models-OpenAI-black) ![Pytest](https://img.shields.io/badge/Pytest-passing-brightgreen)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue) ![FastAPI](https://img.shields.io/badge/API-FastAPI-teal) ![Qdrant](https://img.shields.io/badge/Vector_search-Qdrant-crimson) ![OpenAI](https://img.shields.io/badge/Models-OpenAI-black) [![CI](https://github.com/jwuang/hk-finrag-eval/actions/workflows/ci.yml/badge.svg)](https://github.com/jwuang/hk-finrag-eval/actions/workflows/ci.yml) ![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
 ## Executive summary & problem statement
 
@@ -104,7 +104,7 @@ The judge assigned one primary label to each cold v4 answer. The false refusal r
 | hallucination | 1 | 1 | 0 |
 | **arithmetic_error** | **0** | **0** | **0** |
 
-**Abstention.** Clean refusals on unanswerable questions rose from 12.5% in v1 to 100.0% in v4. The judge labeled 0.7% of all v4 answers and 0.0% of HKEX answers as hallucinations. The guard also refused 28.2% of answerable questions. For Ulta Beauty, it refused even with the right page ranked first. The question called the period FY2023 and the filing called it “fiscal 2022.” Fiscal-period aliases and confidence thresholds calibrated on held-out answerable questions are the next experiment. [Failure cases](results/error_analysis.md) · [Refusal metrics](results/ablation_summary.csv)
+**Abstention.** Clean refusals on unanswerable questions rose from 12.5% in v1 to 100.0% in v4. Note that deterministic `refusal_accuracy` requires zero printed figures, so `v1–v3` refusals citing contextual filing numbers scored `0.994–1.000` on LLM judge `answer_correctness` while failing the zero-figure check, whereas `v4` rewrites abstentions to a zero-figure refusal template. The judge labeled 0.7% of all v4 answers and 0.0% of HKEX answers as hallucinations. The guard also refused 28.2% of answerable questions. For Ulta Beauty, it refused even with the right page ranked first. The question called the period FY2023 and the filing called it “fiscal 2022.” Fiscal-period aliases and confidence thresholds calibrated on held-out answerable questions are the next experiment. [Failure cases](results/error_analysis.md) · [Refusal metrics](results/ablation_summary.csv)
 
 **Retrieval and CPU cost.** Table-aware Markdown and metadata-routed hybrid RRF delivered the largest combined gain. From v1 to v2, Page R@5 rose from 56.9% to 64.9%, Page R@10 from 69.8% to 79.8%, faithfulness from 92.1% to 99.0% and answer correctness from 75.5% to 82.2%. Mean and P95 latency both fell, while the median rose slightly. Adding query expansion and the CPU cross-encoder in v3 cost about 21 s per query on average and lowered page recall. On an Alibaba numerical question, a gold-page table exceeding the reranker's 512-token window fell out of the generation context. Truncation is a plausible cause.
 
@@ -127,7 +127,9 @@ Running [the reranker comparison script](eval/compare_rerankers.py) (`--check-tr
 | `v3_m3` | `bge-reranker-v2-m3` (RTX 4060, bs=16) | **0.677** | **0.819** | **0.547** | **0.548** | 2,120.714 | 2,868.908 |
 
 - **Truncation hypothesis confirmed.** Replacing the 512-token `bge-reranker-base` with the 8,192-token `bge-reranker-v2-m3` raised Combined Page R@5 from **0.569** to **0.677** (+10.9 percentage points, also beating `v2`'s **0.649**), Page R@10 from **0.758** to **0.819**, MRR@5 from **0.422** to **0.547**, and NDCG@5 from **0.426** to **0.548**.
-- **Numerical tables gain the most.** On `numerical_reasoning` (54 queries), Page R@5 rose from **0.435** (`v3_base`) to **0.639** (`v3_m3`), including a jump from **0.450** to **0.717** on FinanceBench numerical queries. Retrieval timings exclude query embedding and include query expansion + pool retrieval + reranking.
+- **Numerical tables gain the most.** On `numerical_reasoning` (54 queries), Page R@5 rose from **0.435** (`v3_base`) to **0.639** (`v3_m3`), including a jump from **0.450** to **0.717** on FinanceBench numerical queries. On HKEX specifically, `v3_m3` raised MRR@5 (**0.502** → **0.571**) and NDCG@5 (**0.498** → **0.540**) over `v2`, while `v2` retained a slight Page R@5 edge on HKEX numerical tables (**0.667** vs **0.542**). Retrieval timings exclude query embedding and include query expansion + pool retrieval + reranking.
+
+![GPU long-context reranker ablation and concurrent Redis 7 serving comparison](results/charts/gpu_followup_comparison.png)
 
 ### GPU Docker Compose + real Redis 7 serving
 
@@ -144,7 +146,7 @@ Under the same `-u 10 -r 2 -t 60s` Locust concurrency workload against GPU Docke
 | `v4_gpu_uncached` | RTX 4060 · disabled | 36 | 0 | 0 | 0.0% | 22,000 | 30,000 | 20,054 | 0.403 |
 | `v4_gpu_cached` | RTX 4060 · Redis 7 | 44 | 0 | 0 | 29.5% | 15,000 | 33,000 | 16,105 | 0.476 |
 
-Moving `v4` reranking to the RTX 4060 cut uncached median latency from **136,000 ms** to **22,000 ms** (**6.18x** lower) and raised throughput from **0.049** to **0.403 req/s** (**8.20x**). Enabling the Redis 7 semantic cache on GPU further reduced median latency by **31.8%** (**22,000 ms** → **15,000 ms**), reduced mean latency by **19.7%** (**20,054 ms** → **16,105 ms**), and raised throughput by **18.1%** (**0.403** → **0.476 req/s**, **0** failures / **0** HTTP 5xx, `redis-cli DBSIZE = 21`).
+Moving `v4` reranking to the RTX 4060 cut uncached median latency from **136,000 ms** to **22,000 ms** (**6.18x** lower) and raised throughput from **0.049** to **0.403 req/s** (**8.20x**). Enabling the Redis 7 semantic cache on GPU further reduced median latency by **31.8%** (**22,000 ms** → **15,000 ms**), reduced mean latency by **19.7%** (**20,054 ms** → **16,105 ms**), and raised throughput by **18.1%** (**0.403** → **0.476 req/s**, **0** failures / **0** HTTP 5xx, `redis-cli DBSIZE = 21`). `v4_gpu_cached` P95 (`33,000 ms`) was slightly above `v4_gpu_uncached` (`30,000 ms`) because `v4_gpu_uncached` disabled paraphrases to stay within cached completions and completed fewer requests (`36` vs `44`) under serialized cold inference, shifting tail composition even as median, mean, and throughput improved.
 
 ## Quickstart & reproducibility
 
@@ -155,6 +157,8 @@ uv sync --locked
 test -f .env || cp .env.example .env
 uv run pytest -v tests/ -W error
 ```
+
+On CPU-only Linux hosts, install CPU PyTorch wheels (`uv pip install --torch-backend=cpu -e .`) and run commands with `uv run --no-sync ...` (or `.venv/bin/pytest ...`) so `uv` does not replace CPU `torch` with the default Linux CUDA wheels in `uv.lock`.
 
 Set `OPENAI_API_KEY` and the model variables from **Measured configuration** in `.env`. Set `OPENAI_BASE_URL` if your provider requires it. The environment check verifies live model access and SQLite request replay.
 
@@ -171,7 +175,9 @@ uv run python -m src.ingestion.table_aware_parser --corpus all
 uv run python -m src.retrieval.vector_store --build
 uv run python eval/run_ablation.py --benchmark all --versions v1 v2 v3 v4
 uv run python eval/error_analysis.py
-uv run python eval/plot_results.py
+uv run python eval/plot_results.py \
+  --gpu-comparison-csv results/gpu_reranker_comparison.csv \
+  --load-test-csv results/load_test_stats.csv
 ```
 
 The runner resumes saved traces. To measure a fresh run, use `--overwrite` in a separate checkout with the prepared data. Run the ablation and API sequentially so each can own the local Qdrant directory.

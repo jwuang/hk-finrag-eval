@@ -1,5 +1,6 @@
 """Phase 0 contracts exercised through the real SDK with an in-memory HTTP transport."""
 
+import ast
 import json
 import sqlite3
 import sys
@@ -928,3 +929,22 @@ def test_check_env_missing_key(
     monkeypatch.setattr(sys, "argv", ["check_env.py"])
     assert check_env.main() == 1
     assert "OPENAI_API_KEY is unset" in capsys.readouterr().err
+
+
+def test_src_has_no_module_level_eval_imports() -> None:
+    offenders: list[str] = []
+    for path in sorted((REPO_ROOT / "src").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "eval" or alias.name.startswith("eval."):
+                        offenders.append(f"{path.relative_to(REPO_ROOT)}: import {alias.name}")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.level == 0
+                and node.module
+                and (node.module == "eval" or node.module.startswith("eval."))
+            ):
+                offenders.append(f"{path.relative_to(REPO_ROOT)}: from {node.module}")
+    assert offenders == []
